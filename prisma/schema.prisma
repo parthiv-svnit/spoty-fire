@@ -1,0 +1,63 @@
+// generator client {
+//   provider = "prisma-client-js"
+// }
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id             String    @id @default(uuid())
+  username       String    @unique
+  bio            String?
+  avatarUrl      String?
+  followers      Follows[] @relation("following")
+  following      Follows[] @relation("follower")
+  playlists      Playlist[]
+  trustedDevices Device[]
+  createdAt      DateTime  @default(now())
+}
+
+model Follows {
+  followerId  String
+  followingId String
+  follower    User   @relation("follower", fields: [followerId], references: [id])
+  following   User   @relation("following", fields: [followingId], references: [id])
+
+  @@id([followerId, followingId])
+}
+
+model Device {
+  id                String   @id @default(uuid())
+  ownerId           String
+  owner             User     @relation(fields: [ownerId], references: [id])
+  name              String
+  deviceFingerprint String   @unique
+  isPublic          Boolean  @default(true)
+  autoSyncEnabled   Boolean  @default(true)
+  createdAt         DateTime @default(now())
+}
+
+model Playlist {
+  id        String          @id @default(uuid())
+  ownerId   String
+  owner     User            @relation(fields: [ownerId], references: [id])
+  title     String
+  isPublic  Boolean         @default(true)
+  tracks    PlaylistTrack[]
+  createdAt DateTime        @default(now())
+}
+
+model PlaylistTrack {
+  playlistId String
+  trackId    String
+  playlist   Playlist @relation(fields: [playlistId], references: [id])
+  addedAt    DateTime @default(now())
+  order      Int
+
+  @@id([playlistId, trackId])
+}
