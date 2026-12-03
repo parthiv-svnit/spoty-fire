@@ -1,5 +1,3 @@
-version: '3.9'
-
 services:
   postgres:
     image: postgres:16-alpine
@@ -33,6 +31,24 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+
+  # Upstash-compatible REST API in front of the local Redis, so the app's
+  # @upstash/redis client works offline:
+  #   UPSTASH_REDIS_REST_URL=http://localhost:8079
+  #   UPSTASH_REDIS_REST_TOKEN=local_dev_token
+  redis-rest:
+    image: hiett/serverless-redis-http:latest
+    container_name: spotyfire_redis_rest
+    restart: unless-stopped
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: local_dev_token
+      SRH_CONNECTION_STRING: redis://redis:6379
+    ports:
+      - '8079:80'
+    depends_on:
+      redis:
+        condition: service_healthy
 
 volumes:
   postgres_data:

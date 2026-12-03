@@ -5,10 +5,13 @@
   "scripts": {
     "dev": "next dev --port 3000",
     "dev:socket": "node server.js",
-    "dev:all": "npm run dev:socket & npm run dev",
-    "build": "next build",
+    "dev:all": "node scripts/dev-all.js",
+    "build": "prisma generate --no-hints && next build",
     "start": "next start",
+    "start:socket": "node server.js",
     "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "postinstall": "prisma generate --no-hints",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate dev",
@@ -22,12 +25,13 @@
     "@tanstack/react-query": "^5.104.4",
     "@types/ws": "^8.18.2",
     "@upstash/redis": "^1.39.0",
-    "axios": "^1.20.0",
     "dotenv": "^18.0.8",
-    "ioredis": "^6.0.0",
-    "next": "16.4.2",
+    "geist": "^1.9.2",
+    "lucide-react": "^1.87.0",
+    "next": "16.4.6",
     "pg": "^8.23.1",
     "prisma": "^7.10.1",
+    "qrcode": "^1.5.4",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "socket.io": "^4.8.4",
@@ -38,11 +42,19 @@
   "devDependencies": {
     "@tailwindcss/turbopack": "^4",
     "@types/node": "^20",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.4.2",
+    "eslint-config-next": "16.4.6",
     "tailwindcss": "^4",
     "typescript": "^5"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "overrides": {
+    "effect": "^3.22.5",
+    "fast-uri": "^3.1.9"
   }
 }
