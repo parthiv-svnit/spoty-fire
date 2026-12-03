@@ -1,7 +1,3 @@
-// generator client {
-//   provider = "prisma-client-js"
-// }
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -10,54 +6,138 @@ datasource db {
   provider = "postgresql"
 }
 
+/// Who can see a part of a profile.
+enum Visibility {
+  PUBLIC
+  FOLLOWERS
+  PRIVATE
+}
+
 model User {
-  id             String    @id @default(uuid())
-  username       String    @unique
-  bio            String?
-  avatarUrl      String?
-  followers      Follows[] @relation("following")
-  following      Follows[] @relation("follower")
-  playlists      Playlist[]
-  trustedDevices Device[]
-  createdAt      DateTime  @default(now())
+  id                String     @id @default(uuid())
+  username          String     @unique
+  /// Sign-in email (lower-cased). Null only for legacy device-token accounts.
+  email             String?    @unique
+  /// scrypt hash: `scrypt$<salt>$<hash>`
+  passwordHash      String?
+  displayName       String     @default("")
+  bio               String?
+  /// https URL or a small data: URL (resized client-side, <= ~150 KB)
+  avatarUrl         String?
+  website           String?
+  pronouns          String?
+  location          String?
+  /// Never shown publicly — used for age checks only.
+  birthday          DateTime?
+  favoriteGenres    String[]   @default([])
+  likesVisibility   Visibility @default(PUBLIC)
+  historyVisibility Visibility @default(FOLLOWERS)
+  /// SHA-256 hash of the legacy device-bound access token (pre-password accounts).
+  tokenHash         String?
+  followers         Follows[]  @relation("following")
+  following         Follows[]  @relation("follower")
+  playlists         Playlist[]
+  trustedDevices    Device[]
+  sessions          Session[]
+  likes             LikedTrack[]
+  plays             PlayHistory[]
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @default(now()) @updatedAt
+}
+
+model Session {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// SHA-256 of the random session token stored in the httpOnly cookie
+  tokenHash  String   @unique
+  userAgent  String   @default("")
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  expiresAt  DateTime
+
+  @@index([userId])
 }
 
 model Follows {
   followerId  String
   followingId String
-  follower    User   @relation("follower", fields: [followerId], references: [id])
-  following   User   @relation("following", fields: [followingId], references: [id])
+  follower    User     @relation("follower", fields: [followerId], references: [id], onDelete: Cascade)
+  following   User     @relation("following", fields: [followingId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
 
   @@id([followerId, followingId])
+  @@index([followingId])
 }
 
 model Device {
   id                String   @id @default(uuid())
   ownerId           String
-  owner             User     @relation(fields: [ownerId], references: [id])
+  owner             User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   name              String
   deviceFingerprint String   @unique
   isPublic          Boolean  @default(true)
   autoSyncEnabled   Boolean  @default(true)
   createdAt         DateTime @default(now())
+
+  @@index([ownerId])
 }
 
 model Playlist {
-  id        String          @id @default(uuid())
-  ownerId   String
-  owner     User            @relation(fields: [ownerId], references: [id])
-  title     String
-  isPublic  Boolean         @default(true)
-  tracks    PlaylistTrack[]
-  createdAt DateTime        @default(now())
+  id          String          @id @default(uuid())
+  ownerId     String
+  owner       User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  isPublic    Boolean         @default(true)
+  tracks      PlaylistTrack[]
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @default(now()) @updatedAt
+
+  @@index([ownerId])
 }
 
 model PlaylistTrack {
-  playlistId String
-  trackId    String
-  playlist   Playlist @relation(fields: [playlistId], references: [id])
-  addedAt    DateTime @default(now())
-  order      Int
+  playlistId   String
+  /// YouTube videoId
+  trackId      String
+  title        String   @default("")
+  channelTitle String   @default("")
+  thumbnailUrl String   @default("")
+  /// artists / album / duration / kind (see Track in src/lib/music/types.ts)
+  meta         Json?
+  playlist     Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  addedAt      DateTime @default(now())
+  order        Int
 
   @@id([playlistId, trackId])
+  @@index([playlistId, order])
+}
+
+model LikedTrack {
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  videoId      String
+  title        String
+  channelTitle String   @default("")
+  thumbnailUrl String   @default("")
+  meta         Json?
+  likedAt      DateTime @default(now())
+
+  @@id([userId, videoId])
+  @@index([userId, likedAt])
+}
+
+model PlayHistory {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  videoId      String
+  title        String
+  channelTitle String   @default("")
+  thumbnailUrl String   @default("")
+  meta         Json?
+  playedAt     DateTime @default(now())
+
+  @@index([userId, playedAt])
 }
