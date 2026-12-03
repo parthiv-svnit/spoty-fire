@@ -1,58 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { dbRoute, HttpError, jsonError, requireUser } from '@/lib/api';
+import { findUserId } from '@/lib/userData';
 
-// POST /api/users/[id]/follow
-// Body: { followerId: string }
-// If the follow already exists, this UNFOLLOWS (toggle behaviour)
-export async function POST(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id: followingId } = await params;
-  const { followerId } = await req.json();
+type Ctx = { params: Promise<{ id: string }> };
 
-  if (!followerId) {
-    return NextResponse.json({ error: 'followerId is required' }, { status: 400 });
-  }
-  if (followerId === followingId) {
-    return NextResponse.json({ error: 'Cannot follow yourself' }, { status: 400 });
-  }
+// POST /api/users/[id]/follow — toggle following [id] as the signed-in user
+export const POST = dbRoute('POST /api/users/[id]/follow', async (req: NextRequest, { params }: Ctx) => {
+  const followingId = await findUserId((await params).id);
+  const me = await requireUser(req);
+  if (!followingId) return jsonError(404, 'User not found');
+  if (me.id === followingId) throw new HttpError(400, 'Cannot follow yourself');
 
-  // Check if follow already exists
-  const existing = await prisma.follows.findUnique({
-    where: { followerId_followingId: { followerId, followingId } },
-  });
+  const target = await prisma.user.findUnique({ where: { id: followingId }, select: { id: true } });
+  if (!target) return jsonError(404, 'User not found');
+
+  const key = { followerId_followingId: { followerId: me.id, followingId } };
+  const existing = await prisma.follows.findUnique({ where: key, select: { followerId: true } });
 
   if (existing) {
-    await prisma.follows.delete({
-      where: { followerId_followingId: { followerId, followingId } },
-    });
-    return NextResponse.json({ following: false });
+    await prisma.follows.delete({ where: key });
   } else {
-    await prisma.follows.create({ data: { followerId, followingId } });
-    return NextResponse.json({ following: true });
+    await prisma.follows.create({ data: { followerId: me.id, followingId } });
   }
-}
+  const followers = await prisma.follows.count({ where: { followingId } });
+  return NextResponse.json({ following: !existing, followers });
+});
 
 // GET /api/users/[id]/follow — list followers and following
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
+export const GET = dbRoute('GET /api/users/[id]/follow', async (_req: NextRequest, { params }: Ctx) => {
+  const id = await findUserId((await params).id);
+  if (!id) return jsonError(404, 'User not found');
+  const select = { id: true, username: true, displayName: true, avatarUrl: true } as const;
   const [followers, following] = await Promise.all([
-    prisma.follows.findMany({
-      where: { followingId: id },
-      include: { follower: { select: { id: true, username: true, avatarUrl: true } } },
-    }),
-    prisma.follows.findMany({
-      where: { followerId: id },
-      include: { following: { select: { id: true, username: true, avatarUrl: true } } },
-    }),
+    prisma.follows.findMany({ where: { followingId: id }, select: { follower: { select } }, take: 200 }),
+    prisma.follows.findMany({ where: { followerId: id }, select: { following: { select } }, take: 200 }),
   ]);
-
   return NextResponse.json({
     followers: followers.map((f) => f.follower),
     following: following.map((f) => f.following),
   });
-}
+});

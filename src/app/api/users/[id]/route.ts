@@ -1,36 +1,66 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { getAuthUser } from '@/lib/auth';
+import { dbRoute, jsonError } from '@/lib/api';
+import { canSee, findUserId, playlistSummarySelect, publicUserSelect, rowToTrack, toPlaylistSummary, toPublicUser } from '@/lib/userData';
+import type { ProfileResponse } from '@/lib/users';
 
-// GET /api/users/[id] — full profile
-export async function GET(
-  _req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
+type Ctx = { params: Promise<{ id: string }> };
+
+// GET /api/users/[id] — public profile (id or username) with the sections the viewer may see.
+export const GET = dbRoute('GET /api/users/[id]', async (req: NextRequest, { params }: Ctx) => {
+  const id = await findUserId((await params).id);
+  if (!id) return jsonError(404, 'User not found');
+  const viewer = await getAuthUser(req);
+  const isSelf = viewer?.id === id;
+
   const user = await prisma.user.findUnique({
     where: { id },
-    include: {
-      playlists: { where: { isPublic: true }, take: 12, orderBy: { createdAt: 'desc' } },
-      trustedDevices: { where: { isPublic: true } },
-      _count: { select: { followers: true, following: true } },
+    select: {
+      ...publicUserSelect,
+      likesVisibility: true,
+      historyVisibility: true,
+      _count: { select: { followers: true, following: true, likes: true } },
     },
   });
-  if (!user) return NextResponse.json({ error: 'User not found' }, { status: 404 });
-  return NextResponse.json(user);
-}
+  if (!user) return jsonError(404, 'User not found');
 
-// PATCH /api/users/[id] — update bio / avatar
-export async function PATCH(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;
-  const body = await req.json();
-  const allowed = ['bio', 'avatarUrl'] as const;
-  const data: Record<string, string> = {};
-  for (const key of allowed) {
-    if (body[key] !== undefined) data[key] = body[key];
-  }
-  const user = await prisma.user.update({ where: { id }, data });
-  return NextResponse.json(user);
-}
+  const [likesVisible, historyVisible, playlists, playlistCount, isFollowing, followsYou] = await Promise.all([
+    canSee(user.likesVisibility, id, viewer?.id),
+    canSee(user.historyVisibility, id, viewer?.id),
+    prisma.playlist.findMany({
+      where: { ownerId: id, ...(isSelf ? {} : { isPublic: true }) },
+      orderBy: { updatedAt: 'desc' },
+      take: 50,
+      select: playlistSummarySelect,
+    }),
+    prisma.playlist.count({ where: { ownerId: id, ...(isSelf ? {} : { isPublic: true }) } }),
+    viewer && !isSelf
+      ? prisma.follows.findUnique({ where: { followerId_followingId: { followerId: viewer.id, followingId: id } }, select: { followerId: true } })
+      : null,
+    viewer && !isSelf
+      ? prisma.follows.findUnique({ where: { followerId_followingId: { followerId: id, followingId: viewer.id } }, select: { followerId: true } })
+      : null,
+  ]);
+
+  const [likes, history] = await Promise.all([
+    likesVisible ? prisma.likedTrack.findMany({ where: { userId: id }, orderBy: { likedAt: 'desc' }, take: 12 }) : [],
+    historyVisible ? prisma.playHistory.findMany({ where: { userId: id }, orderBy: { playedAt: 'desc' }, take: 12 }) : [],
+  ]);
+
+  const body: ProfileResponse = {
+    user: toPublicUser(user),
+    counts: { followers: user._count.followers, following: user._count.following, playlists: playlistCount, likes: user._count.likes },
+    isSelf,
+    isFollowing: Boolean(isFollowing),
+    followsYou: Boolean(followsYou),
+    playlists: playlists.map(toPlaylistSummary),
+    likes: { visibility: user.likesVisibility, visible: likesVisible, preview: likes.map(rowToTrack) },
+    history: {
+      visibility: user.historyVisibility,
+      visible: historyVisible,
+      preview: history.map((h) => ({ ...rowToTrack(h), playedAt: h.playedAt.toISOString() })),
+    },
+  };
+  return NextResponse.json(body, { headers: { 'Cache-Control': 'no-store' } });
+});

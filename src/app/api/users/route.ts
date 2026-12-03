@@ -1,42 +1,22 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { dbRoute } from '@/lib/api';
+import { publicUserSelect, toPublicUser } from '@/lib/userData';
 
-// POST /api/users — create a new user
-export async function POST(req: NextRequest) {
-  try {
-    const { username, bio, avatarUrl } = await req.json();
-    if (!username) {
-      return NextResponse.json({ error: 'username is required' }, { status: 400 });
-    }
-    const user = await prisma.user.create({
-      data: { username, bio, avatarUrl },
-    });
-    return NextResponse.json(user, { status: 201 });
-  } catch (err: any) {
-    if (err.code === 'P2002') {
-      return NextResponse.json({ error: 'Username already taken' }, { status: 409 });
-    }
-    console.error('[POST /api/users]', err);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-  }
-}
-
-// GET /api/users?username=xxx — search by username
-export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const username = searchParams.get('username');
-
-  if (!username) {
-    return NextResponse.json({ error: 'username query param required' }, { status: 400 });
-  }
-
-  const user = await prisma.user.findUnique({
-    where: { username },
-    include: {
-      _count: { select: { followers: true, following: true, playlists: true } },
+// GET /api/users?q=… — find people by username or name
+export const GET = dbRoute('GET /api/users', async (req: NextRequest) => {
+  const q = (req.nextUrl.searchParams.get('q') ?? '').trim().replace(/^@/, '').slice(0, 50);
+  if (!q) return NextResponse.json({ users: [] });
+  const users = await prisma.user.findMany({
+    where: {
+      OR: [
+        { username: { contains: q, mode: 'insensitive' } },
+        { displayName: { contains: q, mode: 'insensitive' } },
+      ],
     },
+    select: { ...publicUserSelect, _count: { select: { followers: true } } },
+    orderBy: { followers: { _count: 'desc' } },
+    take: 20,
   });
-
-  if (!user) return NextResponse.json({ error: 'User not found' }, { status: 404 });
-  return NextResponse.json(user);
-}
+  return NextResponse.json({ users: users.map((u) => ({ ...toPublicUser(u), followers: u._count.followers })) });
+});
