@@ -1,28 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createGuestPin } from '@/lib/redis';
-import { validateGuestPin } from '@/lib/redis';
+import { createGuestPin, isValidPin, validateGuestPin } from '@/lib/redis';
+import { handleError, jsonError, readJson, str } from '@/lib/api';
 
-// POST /api/sessions/pin — create a session PIN
+// POST /api/sessions/pin — allocate a PIN for a session. Body: { sessionId, hostId }
+// (The Socket.io server allocates PINs itself; this endpoint exists for HTTP clients.)
 export async function POST(req: NextRequest) {
-  const { sessionId, hostId } = await req.json();
-  if (!sessionId || !hostId) {
-    return NextResponse.json({ error: 'sessionId and hostId required' }, { status: 400 });
-  }
   try {
+    const body = await readJson(req);
+    const sessionId = str(body.sessionId, 'sessionId', { max: 64 })!;
+    const hostId = str(body.hostId, 'hostId', { max: 64 })!;
     const pin = await createGuestPin(sessionId, hostId);
     return NextResponse.json({ pin, ttlSeconds: 300 });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err) {
+    return handleError(err, 'POST /api/sessions/pin', { usesDatabase: false });
   }
 }
 
 // GET /api/sessions/pin?pin=1234 — validate a PIN
 export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const pin = searchParams.get('pin');
-  if (!pin) return NextResponse.json({ error: 'pin is required' }, { status: 400 });
-
-  const sessionId = await validateGuestPin(pin);
-  if (!sessionId) return NextResponse.json({ valid: false, sessionId: null }, { status: 404 });
-  return NextResponse.json({ valid: true, sessionId });
+  const pin = req.nextUrl.searchParams.get('pin');
+  if (!isValidPin(pin)) return jsonError(400, 'pin must be 4 digits');
+  try {
+    const sessionId = await validateGuestPin(pin);
+    if (!sessionId) return NextResponse.json({ valid: false, sessionId: null }, { status: 404 });
+    return NextResponse.json({ valid: true, sessionId });
+  } catch (err) {
+    return handleError(err, 'GET /api/sessions/pin', { usesDatabase: false });
+  }
 }
