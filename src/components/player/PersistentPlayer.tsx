@@ -1,305 +1,496 @@
 'use client';
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useShallow } from 'zustand/react/shallow';
+import {
+  ChevronUp, ListMusic, Mic2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1, Volume2, VolumeX,
+} from 'lucide-react';
 import { usePlayerStore } from '@/store/playerStore';
-import { useSocket } from '@/hooks/useSocket';
-import { ExpandedPlayerModal } from './ExpandedPlayerModal';
+import { engine, loadYouTubeApi, YT_STATE } from '@/lib/playerEngine';
+import { initSync, setLocalPause } from '@/lib/syncClient';
+import { syncController } from '@/lib/syncController';
+import { api } from '@/lib/apiClient';
+import { toast } from '@/components/ui/Toaster';
+import { Artwork } from '@/components/ui/Artwork';
+import { ArtistLinks } from '@/components/music/ArtistLinks';
+import { LikeButton } from '@/components/music/LikeButton';
+import type { Track } from '@/lib/music/types';
+import { NowPlaying } from './NowPlaying';
+import { SeekBar, formatTime } from './SeekBar';
+import { useNowPlaying } from './nowPlayingStore';
 
-declare global {
-  interface Window {
-    YT: any;
-    onYouTubeIframeAPIReady: () => void;
-    _sfYTReady: boolean;
+/** Errors that mean "this upload can't play here" (not found / private / embedding blocked). */
+const UNPLAYABLE = new Set([2, 5, 100, 101, 150, 152, 153]);
+const UNPLAYABLE_ERRORS: Record<number, string> = {
+  2: 'This song can’t be played',
+  5: 'This song can’t be played in the browser',
+  100: 'This song is no longer available',
+  101: 'This song can’t be played here',
+  150: 'This song can’t be played here',
+};
+
+/** Per title: versions already tried for a song whose upload blocks embedding (this session). */
+const triedAlternatives = new Map<string, string[]>();
+const ALT_KEY = 'sf-embed-alternatives';
+
+/** Remembered "blocked upload → playable version" pairs (this device). */
+function rememberedAlternative(videoId: string): Track | null {
+  try {
+    const map = JSON.parse(localStorage.getItem(ALT_KEY) ?? '{}') as Record<string, Track>;
+    return map[videoId] ?? null;
+  } catch {
+    return null;
+  }
+}
+function rememberAlternative(blockedId: string, alt: Track) {
+  try {
+    const map = JSON.parse(localStorage.getItem(ALT_KEY) ?? '{}') as Record<string, Track>;
+    map[blockedId] = alt;
+    const keys = Object.keys(map);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 300))) delete map[k];
+    localStorage.setItem(ALT_KEY, JSON.stringify(map));
+  } catch {
+    /* storage unavailable */
   }
 }
 
+/** Videos whose error is already being handled (YouTube can fire onError more than once). */
+const handlingError = new Set<string>();
+/** Unplayable songs in a row — stop instead of racing through the whole queue. */
+let consecutiveFailures = 0;
+
+async function recoverBlocked(track: Track): Promise<boolean> {
+  const tried = triedAlternatives.get(track.title) ?? [];
+  if (tried.length >= 3) return false;
+  triedAlternatives.set(track.title, [...tried, track.videoId]);
+  try {
+    const params = new URLSearchParams({
+      videoId: track.videoId,
+      title: track.title,
+      artist: track.artists?.[0]?.name ?? track.channelTitle,
+      exclude: tried.join(','),
+    });
+    const { track: alt } = await api<{ track: Track | null }>(`/api/music/alternative?${params}`);
+    if (!alt) return false;
+    const s = usePlayerStore.getState();
+    if (s.currentTrack?.videoId !== track.videoId) return true;
+    // Remember for the original upload, so next time it switches before even trying.
+    rememberAlternative(tried[0] ?? track.videoId, alt);
+    engine.loadedVideoId = null;
+    s.replaceTrack(track.videoId, alt);
+    s.setIsPlaying(true);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function VolumeControl({ width = 110 }: { width?: number }) {
+  const { volume, isMuted, setVolume, toggleMute } = usePlayerStore(
+    useShallow((s) => ({ volume: s.volume, isMuted: s.isMuted, setVolume: s.setVolume, toggleMute: s.toggleMute })),
+  );
+  const shown = isMuted ? 0 : volume;
+  const Icon = shown === 0 ? VolumeX : shown < 50 ? Volume1 : Volume2;
+  return (
+    <div className="volume" style={{ width: width + 40 }}>
+      <button type="button" className="icon-btn sm" onClick={toggleMute} aria-label={isMuted ? 'Unmute' : 'Mute'} title={isMuted ? 'Unmute (M)' : 'Mute (M)'}>
+        <Icon size={19} />
+      </button>
+      <input
+        type="range"
+        className="range"
+        aria-label="Volume"
+        min={0}
+        max={100}
+        value={shown}
+        onChange={(e) => setVolume(parseInt(e.target.value, 10))}
+        onWheel={(e) => setVolume(volume + (e.deltaY < 0 ? 5 : -5))}
+        style={{ ['--fill' as string]: `${shown}%`, width }}
+      />
+    </div>
+  );
+}
+
 export function PersistentPlayer() {
-  // hydration guard — Zustand persist is client-only
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => { setMounted(true); }, []);
-
   const {
-    currentTrack, isPlaying, isMuted, volume, currentTime,
-    queue, sync, isExpanded,
-    togglePlay, toggleMute, setVolume, setCurrentTime,
-    playNext, playPrev, setExpanded, setIsPlaying,
-  } = usePlayerStore();
+    currentTrack, isPlaying, isMuted, volume, seekRequest, queueLength, sync, repeatMode, isShuffle,
+    togglePlay, seek, playNext, playPrev, cycleRepeatMode, toggleShuffle,
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack, isPlaying: s.isPlaying, isMuted: s.isMuted, volume: s.volume,
+      seekRequest: s.seekRequest, queueLength: s.queue.length + s.autoQueue.length, sync: s.sync,
+      repeatMode: s.repeatMode, isShuffle: s.isShuffle,
+      togglePlay: s.togglePlay, seek: s.seek, playNext: s.playNext, playPrev: s.playPrev,
+      cycleRepeatMode: s.cycleRepeatMode, toggleShuffle: s.toggleShuffle,
+    })),
+  );
+  const showNowPlaying = useNowPlaying((s) => s.show);
+  const npOpen = useNowPlaying((s) => s.open);
+  const npTab = useNowPlaying((s) => s.tab);
 
-  const playerRef      = useRef<any>(null);
-  const ytDivRef       = useRef<HTMLDivElement>(null);
-  const [ytReady, setYtReady]         = useState(false);
-  const [duration, setDuration]       = useState(0);
+  const [ready, setReady] = useState(false);
+  const [apiFailed, setApiFailed] = useState(false);
   const [displayTime, setDisplayTime] = useState(0);
-  const intervalRef    = useRef<ReturnType<typeof setInterval>>();
-  const prevVideoId    = useRef<string | null>(null);
+  const [duration, setDuration] = useState(0);
+  const [ytState, setYtState] = useState<number>(YT_STATE.UNSTARTED);
+  const [blocked, setBlocked] = useState(false);
+  const lastStateChange = useRef(0);
 
-  const { broadcastPlay, isConnected } = useSocket();
+  const isGuest = Boolean(sync.sessionId && !sync.isHost);
+  const localPaused = isGuest && sync.localPaused;
+  const videoId = currentTrack?.videoId ?? null;
 
-  // ── Load YT IFrame API (once, client-only) ────────────────────────────────
+  // ── Party sync connection (module singleton) ──────────────────────────────
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-
-    const init = () => {
-      if (!ytDivRef.current) return;
-      playerRef.current = new window.YT.Player(ytDivRef.current, {
-        height: '0', width: '0',
-        playerVars: {
-          autoplay: 0, controls: 0, disablekb: 1,
-          enablejsapi: 1, origin: window.location.origin, rel: 0,
-          modestbranding: 1,
-        },
-        events: {
-          onReady: () => {
-            playerRef.current.setVolume(usePlayerStore.getState().volume);
-            window._sfYTReady = true;
-          },
-          onStateChange: (e: any) => {
-            // State 0 = ENDED → auto-advance
-            if (e.data === 0) {
-              usePlayerStore.getState().playNext();
-            }
-          },
-        },
-      });
-    };
-
-    if (window.YT?.Player) {
-      init();
-      setYtReady(true);
-    } else {
-      // Attach callback before loading script to avoid race
-      window.onYouTubeIframeAPIReady = () => {
-        init();
-        setYtReady(true);
-      };
-      if (!document.querySelector('script[src*="youtube.com/iframe_api"]')) {
-        const tag = document.createElement('script');
-        tag.src = 'https://www.youtube.com/iframe_api';
-        document.head.appendChild(tag);
-      }
-    }
+    initSync();
   }, []);
 
-  // ── Load video when track changes ─────────────────────────────────────────
+  // ── Create the headless YouTube player once ───────────────────────────────
   useEffect(() => {
-    if (!currentTrack || !playerRef.current?.loadVideoById) return;
-    if (prevVideoId.current === currentTrack.videoId) return;
-    prevVideoId.current = currentTrack.videoId;
-    try {
-      playerRef.current.loadVideoById({ videoId: currentTrack.videoId, startSeconds: 0 });
-    } catch (_) {}
-  }, [currentTrack?.videoId]); // eslint-disable-line
+    let cancelled = false;
+    let player: YT.Player | null = null;
 
-  // ── Play / Pause ──────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!playerRef.current) return;
-    try {
-      if (isPlaying) playerRef.current.playVideo?.();
-      else           playerRef.current.pauseVideo?.();
-    } catch (_) {}
-  }, [isPlaying]);
+    // The iframe lives outside React's tree so React never fights the API over the DOM.
+    const host = document.createElement('div');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'position:fixed;left:0;bottom:0;width:160px;height:90px;opacity:0.01;overflow:hidden;pointer-events:none;z-index:0;';
+    const target = document.createElement('div');
+    host.appendChild(target);
+    document.body.appendChild(host);
 
-  // ── Volume / Mute ─────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!playerRef.current) return;
-    try { playerRef.current.setVolume?.(isMuted ? 0 : volume); } catch (_) {}
-  }, [volume, isMuted]);
+    loadYouTubeApi()
+      .then((YTApi) => {
+        if (cancelled) return;
+        player = new YTApi.Player(target, {
+          height: '90',
+          width: '160',
+          playerVars: {
+            autoplay: 0, controls: 0, disablekb: 1, enablejsapi: 1, fs: 0, iv_load_policy: 3,
+            origin: window.location.origin, playsinline: 1, rel: 0,
+          },
+          events: {
+            onReady: () => {
+              if (cancelled || !player) return;
+              engine.register(player);
+              setReady(true);
+            },
+            onStateChange: (e) => {
+              lastStateChange.current = Date.now();
+              engine.setState(e.data);
+              setYtState(e.data);
+              if (e.data === YT_STATE.PLAYING) {
+                setBlocked(false);
+                consecutiveFailures = 0;
+              }
+              if (e.data === YT_STATE.ENDED) {
+                const s = usePlayerStore.getState();
+                // Guests follow the host, who will send the next track.
+                if (!(s.sync.sessionId && !s.sync.isHost)) s.playNext({ auto: true });
+              }
+            },
+            onError: (e) => {
+              const s = usePlayerStore.getState();
+              const permanent = UNPLAYABLE.has(e.data) && e.data !== 5;
+              const guest = Boolean(s.sync.sessionId && !s.sync.isHost);
+              // In a room, a transient error shouldn't stop the party: rebuild and rejoin the timeline.
+              if (syncController.active && !permanent) {
+                engine.loadedVideoId = null;
+                syncController.resyncNow();
+                return;
+              }
+              const track = s.currentTrack;
+              if (!track || guest) return; // the host replaces / skips for everyone
+              if (handlingError.has(track.videoId)) return;
+              handlingError.add(track.videoId);
+              void (async () => {
+                try {
+                  // Try another upload of the same song first (lyric / audio / syndicated version).
+                  if (await recoverBlocked(track)) return;
+                  const reason = UNPLAYABLE_ERRORS[e.data] ?? `Playback error (${e.data})`;
+                  const st = usePlayerStore.getState();
+                  if (st.currentTrack?.videoId !== track.videoId) return;
+                  consecutiveFailures += 1;
+                  const canSkip = (st.queue.length > 0 || st.autoQueue.length > 0) && consecutiveFailures < 4;
+                  if (canSkip) {
+                    toast(`“${track.title}” can’t be played here — skipping`, 'error');
+                    st.playNext();
+                  } else {
+                    toast(consecutiveFailures >= 4 ? 'Several songs in a row can’t be played on this site right now. Try another song or playlist.' : reason, 'error');
+                    st.setIsPlaying(false);
+                    consecutiveFailures = 0;
+                  }
+                } finally {
+                  setTimeout(() => handlingError.delete(track.videoId), 5000);
+                }
+              })();
+            },
+          },
+        });
+      })
+      .catch((err: Error) => {
+        if (cancelled) return;
+        console.warn('[player]', err.message);
+        setApiFailed(true);
+      });
 
-  // ── External seek ─────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!playerRef.current || currentTime === 0) return;
-    try { playerRef.current.seekTo?.(currentTime, true); } catch (_) {}
-  }, [currentTime]);
-
-  // ── Progress ticker ───────────────────────────────────────────────────────
-  useEffect(() => {
-    clearInterval(intervalRef.current);
-    if (!isPlaying) return;
-    intervalRef.current = setInterval(() => {
+    return () => {
+      cancelled = true;
+      engine.unregister();
       try {
-        const t = playerRef.current?.getCurrentTime?.() ?? 0;
-        const d = playerRef.current?.getDuration?.() ?? 0;
-        setDisplayTime(t);
-        if (d > 0) setDuration(d);
-      } catch (_) {}
-    }, 500);
-    return () => clearInterval(intervalRef.current);
-  }, [isPlaying]);
+        player?.destroy();
+      } catch {
+        /* already gone */
+      }
+      host.remove();
+    };
+  }, []);
 
-  const handleSeek = useCallback((t: number) => {
-    try { playerRef.current?.seekTo?.(t, true); } catch (_) {}
-    setCurrentTime(t);
-    setDisplayTime(t);
-  }, [setCurrentTime]);
+  // ── A song we already know can't be embedded: switch to its playable version ──
+  useEffect(() => {
+    if (!videoId) return;
+    const s = usePlayerStore.getState();
+    if (s.sync.sessionId && !s.sync.isHost) return; // guests follow the host's choice
+    const alt = rememberedAlternative(videoId);
+    if (alt && alt.videoId !== videoId) s.replaceTrack(videoId, alt);
+  }, [videoId]);
 
-  const handleHostPlay = useCallback(() => {
-    if (sync.isHost && sync.sessionId && currentTrack) {
-      broadcastPlay({ sessionId: sync.sessionId, ...currentTrack, seekTo: displayTime });
+  // ── Load the current track ─────────────────────────────────────────────────
+  useEffect(() => {
+    if (!ready || !videoId || syncController.active || engine.loadedVideoId === videoId) return;
+    engine.loadedVideoId = videoId;
+    const shouldPlay = usePlayerStore.getState().isPlaying;
+    engine.call((p) => (shouldPlay ? p.loadVideoById({ videoId, startSeconds: 0 }) : p.cueVideoById({ videoId, startSeconds: 0 })));
+  }, [ready, videoId]);
+
+  // ── Play / pause ───────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!ready || !videoId || syncController.active) return;
+    engine.call((p) => (isPlaying ? p.playVideo() : p.pauseVideo()));
+  }, [ready, isPlaying, videoId]);
+
+  // ── Volume / mute ──────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!ready) return;
+    engine.call((p) => {
+      p.setVolume(volume);
+      if (isMuted) p.mute();
+      else p.unMute();
+    });
+  }, [ready, volume, isMuted]);
+
+  // ── Seek requests ──────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!ready || !seekRequest || syncController.active) return;
+    engine.call((p) => {
+      p.seekTo(seekRequest.time, true);
+      // seekTo() on a cued video starts playback, so re-assert the intended state.
+      if (usePlayerStore.getState().isPlaying) p.playVideo();
+      else p.pauseVideo();
+    });
+  }, [ready, seekRequest]);
+
+  // ── Progress ticker + autoplay-blocked detection ───────────────────────────
+  useEffect(() => {
+    if (!ready) return;
+    const id = setInterval(() => {
+      const s = usePlayerStore.getState();
+      if (!s.currentTrack) return;
+      setDisplayTime(engine.getCurrentTime());
+      const d = engine.getDuration();
+      if (d > 0) setDuration(d);
+      const state = engine.getState();
+      // While the sync controller is pre-buffering / waiting for a scheduled start, paused is expected.
+      const stuck =
+        s.isPlaying && !s.sync.localPaused && !syncController.busy && state !== YT_STATE.PLAYING && state !== YT_STATE.BUFFERING;
+      setBlocked(stuck && Date.now() - lastStateChange.current > 2500);
+    }, 250);
+    return () => clearInterval(id);
+  }, [ready]);
+
+  // ── Space toggles playback (outside of form fields) ───────────────────────
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(el.tagName) || el.getAttribute('role') === 'row')) return;
+      const s = usePlayerStore.getState();
+      if (!s.currentTrack) return;
+      e.preventDefault();
+      if (s.sync.sessionId && !s.sync.isHost) setLocalPause(!s.sync.localPaused);
+      else s.togglePlay();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // ── Media Session: lock screen / headset / media keys ─────────────────────
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !currentTrack) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentTrack.title,
+        artist: currentTrack.channelTitle,
+        album: currentTrack.album?.name ?? '',
+        artwork: [{ src: currentTrack.thumbnailUrl, sizes: '544x544' }],
+      });
+    } catch {
+      /* unsupported */
     }
+  }, [currentTrack]);
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = currentTrack ? (isPlaying && !localPaused ? 'playing' : 'paused') : 'none';
+  }, [currentTrack, isPlaying, localPaused]);
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    const st = () => usePlayerStore.getState();
+    const guest = () => Boolean(st().sync.sessionId && !st().sync.isHost);
+    const set = (a: MediaSessionAction, h: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(a, h);
+      } catch {
+        /* unsupported action */
+      }
+    };
+    set('play', () => (guest() ? setLocalPause(false) : st().setIsPlaying(true)));
+    set('pause', () => (guest() ? setLocalPause(true) : st().setIsPlaying(false)));
+    set('nexttrack', () => !guest() && st().playNext());
+    set('previoustrack', () => !guest() && st().playPrev());
+    set('seekto', (d) => !guest() && d.seekTime !== undefined && st().seek(d.seekTime));
+    return () => {
+      for (const a of ['play', 'pause', 'nexttrack', 'previoustrack', 'seekto'] as MediaSessionAction[]) set(a, null);
+    };
+  }, []);
+
+  const handleSeek = useCallback(
+    (t: number) => {
+      seek(t);
+      setDisplayTime(t);
+    },
+    [seek],
+  );
+
+  /** Resume after the browser blocked autoplay (needs a user gesture). */
+  const unblock = useCallback(() => {
+    if (syncController.active) syncController.resyncNow();
+    else engine.call((p) => p.playVideo());
+    setBlocked(false);
+  }, []);
+
+  const onPlayPause = () => {
+    if (blocked) return unblock();
+    if (isGuest) return setLocalPause(!localPaused);
     togglePlay();
-  }, [sync, currentTrack, displayTime, broadcastPlay, togglePlay]);
-
-  const fmt = (s: number) => {
-    const m = Math.floor(s / 60);
-    return `${m}:${Math.floor(s % 60).toString().padStart(2, '0')}`;
   };
-  const pct = duration > 0 ? (displayTime / duration) * 100 : 0;
 
-  // Don't render until client hydration is complete
-  if (!mounted) return null;
+  // Reset the progress display when the track changes (render-time derived state).
+  const [shownVideoId, setShownVideoId] = useState<string | null>(videoId);
+  if (shownVideoId !== videoId) {
+    setShownVideoId(videoId);
+    setDisplayTime(0);
+    setDuration(currentTrack?.duration ?? 0);
+  }
+
+  const buffering = isPlaying && !localPaused && ytState === YT_STATE.BUFFERING;
+  const playingNow = isPlaying && !localPaused;
+  const lockNav = !currentTrack || isGuest;
+  const shownDuration = duration || currentTrack?.duration || 0;
+  const RepeatIcon = repeatMode === 'one' ? Repeat1 : Repeat;
 
   return (
     <>
-      {/* Hidden YT target — zero-size div, never SSR'd */}
-      <div ref={ytDivRef} id="youtube-player" style={{ position: 'absolute', top: -9999, left: -9999, width: 1, height: 1 }} />
+      {npOpen && (
+        <NowPlaying displayTime={displayTime} duration={shownDuration} onSeek={handleSeek} blocked={blocked} onPlayPause={onPlayPause} buffering={buffering} />
+      )}
 
-      {/* Full-screen expanded view */}
-      <ExpandedPlayerModal
-        playerRef={playerRef}
-        displayTime={displayTime}
-        duration={duration}
-        onSeek={handleSeek}
-        onHostPlay={handleHostPlay}
-      />
-
-      {/* ── Persistent bottom bar ────────────────────────────────── */}
-      <div className="player-bar glass" style={{ borderTop: '1px solid var(--border)', zIndex: 100 }}>
-
-        {/* Left — track info, clickable to expand */}
-        <div
-          onClick={() => currentTrack && setExpanded(true)}
-          style={{
-            display: 'flex', alignItems: 'center', gap: '0.875rem',
-            minWidth: 0, cursor: currentTrack ? 'pointer' : 'default',
-          }}
-          title={currentTrack ? 'Click to expand player' : undefined}
-        >
+      <div className="player" role="region" aria-label="Player">
+        {/* Left — track */}
+        <div className="player-left">
           {currentTrack ? (
             <>
-              <div style={{ position: 'relative', flexShrink: 0 }}>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={currentTrack.thumbnailUrl}
-                  alt=""
-                  style={{ width: 44, height: 44, borderRadius: 6, objectFit: 'cover', display: 'block' }}
-                />
-                {isPlaying && (
-                  <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.45)', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <div className="playing-bars" style={{ transform: 'scale(0.65)' }}>
-                      <span /><span /><span />
-                    </div>
-                  </div>
-                )}
+              <button type="button" onClick={() => showNowPlaying()} aria-label="Open now playing" style={{ position: 'relative', borderRadius: 6 }}>
+                <Artwork src={currentTrack.thumbnailUrl} seed={currentTrack.videoId} className="player-art" eager />
+              </button>
+              <div className="player-meta">
+                <div className="player-title">
+                  {currentTrack.album?.id ? <Link href={`/album/${currentTrack.album.id}`}>{currentTrack.title}</Link> : <button type="button" onClick={() => showNowPlaying()}>{currentTrack.title}</button>}
+                </div>
+                <div className="player-artist">
+                  {buffering ? 'Loading…' : localPaused ? 'Paused on this device' : <ArtistLinks track={currentTrack} max={3} />}
+                </div>
               </div>
-              <div style={{ minWidth: 0 }}>
-                <p style={{ fontWeight: 600, fontSize: '0.85rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 180 }}>
-                  {currentTrack.title}
-                </p>
-                <p style={{ color: 'var(--text-muted)', fontSize: '0.75rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 180 }}>
-                  {currentTrack.channelTitle}
-                </p>
-              </div>
-              <span style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>⌃</span>
+              <span className="hide-sm"><LikeButton track={currentTrack} /></span>
             </>
           ) : (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-              <div style={{ width: 44, height: 44, borderRadius: 6, background: 'var(--bg-card)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem', flexShrink: 0 }}>
-                ♪
-              </div>
-              <span style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>Nothing playing</span>
+            <div className="player-meta">
+              <div className="player-title" style={{ color: 'var(--text-2)' }}>{apiFailed ? 'Player couldn’t load' : 'Nothing playing'}</div>
+              <div className="player-artist">{apiFailed ? 'Check your connection and reload' : 'Pick a song to start listening'}</div>
             </div>
           )}
         </div>
 
-        {/* Center — controls + progress */}
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.5rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem' }}>
-            <button onClick={playPrev} disabled={!currentTrack} style={ctrlStyle}>⏮</button>
+        {/* Center — transport + progress */}
+        <div className="player-center">
+          <div className="player-controls">
+            <button type="button" className="icon-btn sm hide-xs" data-on={isShuffle} onClick={toggleShuffle} disabled={lockNav} aria-label="Shuffle" aria-pressed={isShuffle} title="Shuffle">
+              <Shuffle size={18} />
+            </button>
+            <button type="button" className="icon-btn hide-xs" onClick={playPrev} disabled={lockNav} aria-label="Previous" title="Previous (Shift+P)">
+              <SkipBack size={20} fill="currentColor" />
+            </button>
             <button
-              onClick={handleHostPlay}
+              type="button"
+              className="play-main"
+              data-pulse={blocked}
+              onClick={onPlayPause}
               disabled={!currentTrack}
-              style={{
-                width: 40, height: 40, borderRadius: '50%',
-                background: currentTrack ? 'var(--accent)' : 'var(--bg-card)',
-                border: 'none', color: 'white',
-                fontSize: '1rem', cursor: currentTrack ? 'pointer' : 'default',
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                boxShadow: currentTrack ? '0 0 16px var(--accent-glow)' : 'none',
-                transition: 'all 0.15s',
-              }}
+              aria-label={blocked ? 'Tap to start audio' : playingNow ? 'Pause' : 'Play'}
+              title={blocked ? 'Your browser blocked autoplay — tap to start' : isGuest ? (localPaused ? 'Resume on this device' : 'Pause on this device') : undefined}
             >
-              {isPlaying ? '⏸' : '▶'}
+              {buffering ? <span className="spinner" style={{ width: 18, height: 18 }} /> : playingNow && !blocked ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" style={{ marginLeft: 2 }} />}
             </button>
-            <button onClick={playNext} disabled={!currentTrack} style={ctrlStyle}>⏭</button>
+            <button type="button" className="icon-btn" onClick={() => playNext()} disabled={lockNav} aria-label="Next" title="Next (Shift+N)">
+              <SkipForward size={20} fill="currentColor" />
+            </button>
+            <button type="button" className="icon-btn sm hide-xs" data-on={repeatMode !== 'off'} onClick={cycleRepeatMode} disabled={lockNav} aria-label={`Repeat: ${repeatMode}`} title={`Repeat: ${repeatMode}`}>
+              <RepeatIcon size={18} />
+            </button>
           </div>
-
-          {/* Progress bar */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', width: '100%' }}>
-            <span style={{ color: 'var(--text-muted)', fontSize: '0.7rem', minWidth: 32, textAlign: 'right' }}>{fmt(displayTime)}</span>
-            <div
-              role="slider" aria-valuemin={0} aria-valuemax={duration} aria-valuenow={displayTime}
-              style={{ flex: 1, height: 4, background: 'var(--border-bright)', borderRadius: 99, cursor: 'pointer', position: 'relative', overflow: 'hidden' }}
-              onClick={(e) => {
-                if (!duration) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                handleSeek(((e.clientX - rect.left) / rect.width) * duration);
-              }}
-            >
-              <div style={{ position: 'absolute', top: 0, left: 0, bottom: 0, width: `${pct}%`, background: 'var(--accent)', borderRadius: 99, transition: 'width 0.5s linear' }} />
-            </div>
-            <span style={{ color: 'var(--text-muted)', fontSize: '0.7rem', minWidth: 32 }}>{fmt(duration)}</span>
+          <div className="progress">
+            <span className="time">{formatTime(displayTime)}</span>
+            <SeekBar value={displayTime} max={shownDuration} onCommit={handleSeek} disabled={lockNav} label="Seek" />
+            <span className="time">{formatTime(shownDuration)}</span>
           </div>
         </div>
 
-        {/* Right — volume + sync badge */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', justifyContent: 'flex-end' }}>
-          {/* Socket connection dot */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }} title={isConnected ? 'Socket connected' : 'Socket disconnected'}>
-            <div style={{
-              width: 6, height: 6, borderRadius: '50%',
-              background: isConnected ? 'var(--green)' : '#6b7280',
-              boxShadow: isConnected ? '0 0 5px var(--green)' : 'none',
-            }} />
-          </div>
-
+        {/* Right — room, lyrics, queue, volume */}
+        <div className="player-right">
           {sync.sessionId && (
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: '0.4rem',
-              background: 'var(--green-dim)', borderRadius: 99,
-              padding: '0.2rem 0.6rem', fontSize: '0.72rem',
-              color: 'var(--green)', fontWeight: 600,
-            }}>
-              <span className="sync-dot" />
-              {sync.isHost ? `PIN: ${sync.pin}` : 'Synced'}
-              {sync.connectedPeers > 1 && ` · ${sync.connectedPeers}`}
-            </div>
+            <Link href="/sync" className="party-pill hide-sm" title={sync.isHost ? 'You are hosting a room' : 'You are in a room'}>
+              <i className="live-dot" />
+              {sync.isHost ? `PIN ${sync.pin}` : 'Synced'} · {sync.connectedPeers}
+            </Link>
           )}
-
-          <button onClick={toggleMute} style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', fontSize: '1rem', cursor: 'pointer' }}>
-            {isMuted ? '🔇' : volume > 50 ? '🔊' : '🔉'}
+          <button type="button" className="icon-btn sm" data-on={npOpen && npTab === 'lyrics'} onClick={() => showNowPlaying('lyrics')} disabled={!currentTrack} aria-label="Lyrics" title="Lyrics">
+            <Mic2 size={18} />
           </button>
-          <input
-            type="range" className="player-progress"
-            min={0} max={100} value={isMuted ? 0 : volume}
-            onChange={(e) => setVolume(parseInt(e.target.value, 10))}
-            style={{ width: 80 }}
-          />
-          {queue.length > 0 && (
-            <button
-              onClick={() => setExpanded(true)}
-              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', fontSize: '0.75rem', cursor: 'pointer', padding: '0.25rem 0.5rem' }}
-            >
-              ☰ {queue.length}
-            </button>
-          )}
+          <button type="button" className="icon-btn sm" data-on={npOpen && npTab === 'queue'} onClick={() => showNowPlaying('queue')} disabled={!currentTrack && queueLength === 0} aria-label="Up next" title="Up next">
+            <ListMusic size={19} />
+          </button>
+          <VolumeControl />
+          <button type="button" className="icon-btn sm" onClick={() => showNowPlaying()} disabled={!currentTrack} aria-label="Open now playing" title="Now playing">
+            <ChevronUp size={20} />
+          </button>
         </div>
+
+        {currentTrack && shownDuration > 0 && (
+          <div className="mini-progress" aria-hidden="true">
+            <i style={{ width: `${Math.min(100, (displayTime / shownDuration) * 100)}%` }} />
+          </div>
+        )}
       </div>
     </>
   );
 }
-
-const ctrlStyle: React.CSSProperties = {
-  background: 'none', border: 'none', color: 'var(--text-secondary)',
-  fontSize: '1.1rem', cursor: 'pointer', padding: '0.25rem',
-  transition: 'color 0.15s', opacity: 1,
-};
