@@ -8,6 +8,7 @@ export function toTrackFromItem(item: TrackItem | Track): Track {
   if (item.duration) t.duration = item.duration;
   if (item.explicit) t.explicit = true;
   if (item.kind) t.kind = item.kind;
+  if (item.plays) t.plays = item.plays;
   return t;
 }
 

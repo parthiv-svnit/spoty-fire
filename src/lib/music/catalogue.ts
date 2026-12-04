@@ -400,9 +400,32 @@ function playlistItems(json: unknown): { tracks: Track[]; continuation: string |
   return { tracks, continuation };
 }
 
+/** Radio mixes (`RDAMVM<videoId>`, `RDCLAK…` radios) can't be browsed — build the page from the radio queue. */
+async function getRadioMix(id: string, locale: Locale): Promise<PlaylistPage> {
+  const seedId = id.startsWith('RDAMVM') ? id.slice(6) : undefined;
+  const tracks = await getRadio(seedId ? { videoId: seedId, playlistId: id } : { playlistId: id }, locale);
+  if (!tracks.length) throw new Error('Mix not found');
+  const seed = tracks.find((t) => t.videoId === seedId) ?? tracks[0];
+  const lead = seed.artists?.[0]?.name ?? seed.channelTitle;
+  const names = [...new Set(tracks.flatMap((t) => (t.artists?.length ? t.artists.map((a) => a.name) : [t.channelTitle])).filter(Boolean))];
+  const others = names.filter((n) => n !== lead).slice(0, 3);
+  return {
+    id,
+    title: lead ? `${lead} Mix` : `${seed.title} Mix`,
+    author: 'Spoty-Fire',
+    description: `A mix of ${[lead, ...others].filter(Boolean).join(', ')} and more — made from “${seed.title}”.`,
+    thumbnailUrl: seed.thumbnailUrl,
+    stats: `${tracks.length} songs`,
+    tracks,
+  };
+}
+
 export async function getPlaylist(id: string, locale: Locale, maxTracks = 300): Promise<PlaylistPage> {
+  if (id.startsWith('RDAMVM')) return getRadioMix(id, locale);
   const browseId = id.startsWith('VL') ? id : `VL${id}`;
   const json = await innertube('browse', { browseId }, locale, TTL.page);
+  // Other radio ids (RDEM…, RDAT…) don't always browse: fall back to their radio queue.
+  if (id.startsWith('RD') && !playlistItems(json).tracks.length) return getRadioMix(id, locale);
   const h = responsiveHeader(json) ?? (isObj(dig(json, 'header', 'musicEditablePlaylistDetailHeaderRenderer')) ? (dig(json, 'header', 'musicEditablePlaylistDetailHeaderRenderer', 'header', 'musicDetailHeaderRenderer') as Record<string, unknown>) : undefined);
   let { tracks, continuation } = playlistItems(json);
 

@@ -13,6 +13,7 @@ import type { Track } from '@/lib/music/types';
 import { ArtistLinks } from './ArtistLinks';
 import { LikeButton } from './LikeButton';
 import { TrackMenu } from './TrackMenu';
+import { TrackViews } from './TrackViews';
 
 export function Equalizer({ paused }: { paused?: boolean }) {
   return (
@@ -96,6 +97,7 @@ export const TrackRow = memo(function TrackRow({ track, index, showIndex, showAr
           </div>
           <div className="tl-sub">
             <ArtistLinks track={track} />
+            <TrackViews track={track} prefix=" • " className="tl-views" />
           </div>
         </div>
       </div>

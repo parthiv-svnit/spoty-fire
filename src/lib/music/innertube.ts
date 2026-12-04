@@ -21,7 +21,7 @@ export class MusicApiError extends Error {
   }
 }
 
-export type Endpoint = 'search' | 'browse' | 'next' | 'music/get_search_suggestions';
+export type Endpoint = 'search' | 'browse' | 'next' | 'player' | 'music/get_search_suggestions';
 
 interface Entry {
   at: number;
@@ -51,6 +51,10 @@ export function localeFromHeaders(headers: Headers): Locale {
   return { gl, hl: 'en' };
 }
 
+/**
+ * POST an InnerTube request. `ttlMs <= 0` skips the response cache (for large payloads such as
+ * `player`, whose callers keep only a few fields in their own cache).
+ */
 export async function innertube<T = unknown>(endpoint: Endpoint, body: Record<string, unknown>, locale: Locale, ttlMs: number): Promise<T> {
   const key = `${endpoint}|${locale.gl}|${JSON.stringify(body)}`;
   const hit = cache.get(key);
@@ -89,6 +93,7 @@ export async function innertube<T = unknown>(endpoint: Endpoint, body: Record<st
     const json = (await res.json().catch(() => null)) as T | null;
     if (!json) throw new MusicApiError('YouTube Music returned an invalid response', 502);
 
+    if (ttlMs <= 0) return json;
     if (cache.size >= MAX_ENTRIES) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);

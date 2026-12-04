@@ -399,7 +399,7 @@ export function parseAnyItem(wrapper: unknown, ctx: { firstGroupIsArtists?: bool
   return null;
 }
 
-/** Item → plain Track (drops the `type` / `plays` tags). */
+/** Item → plain Track (drops the `type` tag). */
 export function toTrack(item: Track): Track {
   const track: Track = {
     videoId: item.videoId,
@@ -412,6 +412,7 @@ export function toTrack(item: Track): Track {
   if (item.duration) track.duration = item.duration;
   if (item.explicit) track.explicit = true;
   if (item.kind) track.kind = item.kind;
+  if (item.plays) track.plays = item.plays;
   return track;
 }
 

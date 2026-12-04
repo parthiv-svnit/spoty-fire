@@ -27,9 +27,11 @@ export interface Track {
   explicit?: boolean;
   /** 'song' = audio track, 'video' = music video / upload */
   kind?: 'song' | 'video';
+  /** YouTube Music's own counter label when the listing had one, e.g. "3.7B plays" */
+  plays?: string;
 }
 
-export type TrackItem = Track & { type: 'song' | 'video'; plays?: string };
+export type TrackItem = Track & { type: 'song' | 'video' };
 
 export interface AlbumItem {
   type: 'album';
@@ -71,6 +73,8 @@ export interface Shelf {
   items: MusicItem[];
   /** route of a "see all" page in our app */
   moreHref?: string;
+  /** personalised shelves: a bigger set of candidates the client reshuffles on "Refresh" (instantly) */
+  pool?: MusicItem[];
 }
 
 export interface MoodCategory {
@@ -156,7 +160,46 @@ export interface HomeFeed {
   moods: MoodCategory[];
 }
 
+/** One word of a time-synced lyric line (seconds from the start of the song). */
+export interface LyricWord {
+  t: number;
+  /** the word including its trailing space, so lines re-join exactly */
+  text: string;
+}
+
+export interface LyricLine {
+  /** start, seconds */
+  t: number;
+  /** end, seconds (next line's start, capped for long instrumental gaps) */
+  end: number;
+  text: string;
+  words: LyricWord[];
+  /** true when word timings are estimated from the line timing (plain LRC) */
+  estimated?: boolean;
+}
+
 export interface LyricsResult {
+  /** plain lyrics text (YouTube Music, or the synced lines joined) */
   lyrics: string | null;
+  /** credit line for the plain lyrics, e.g. "Source: Musixmatch" */
   source?: string;
+  /** time-synced lines, when a synced version was found */
+  lines?: LyricLine[];
+  /** credit for the synced lines */
+  syncedSource?: string;
+  /** the song is an instrumental */
+  instrumental?: boolean;
+}
+
+/** "Written by" → ["Max Martin", …] */
+export interface CreditSection {
+  label: string;
+  names: string[];
+}
+
+export interface SongCredits {
+  videoId: string;
+  sections: CreditSection[];
+  /** raw view counter of this upload (YouTube), when known */
+  views: number | null;
 }
