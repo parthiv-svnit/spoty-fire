@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { clearSessionCookie, hashPassword, verifyPassword } from '@/lib/auth';
+import { clearSessionCookie, hashPassword, verifyPassword, forgetUserSessions } from '@/lib/auth';
 import { dbRoute, HttpError, jsonError, readJson, requireUser } from '@/lib/api';
 import { getMe, normaliseEmail, parseProfileInput, validatePassword } from '@/lib/userData';
 
@@ -31,6 +31,7 @@ export const PATCH = dbRoute('PATCH /api/me', async (req: NextRequest) => {
   }
 
   await prisma.user.update({ where: { id: me.id }, data });
+  forgetUserSessions(me.id);
   return NextResponse.json({ user: await getMe(me.id) });
 });
 
@@ -43,6 +44,7 @@ export const DELETE = dbRoute('DELETE /api/me', async (req: NextRequest) => {
     return jsonError(403, 'Incorrect password.');
   }
   await prisma.user.delete({ where: { id: me.id } });
+  forgetUserSessions(me.id);
   const res = NextResponse.json({ deleted: true });
   clearSessionCookie(res, req);
   return res;

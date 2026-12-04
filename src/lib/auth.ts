@@ -89,7 +89,25 @@ export function clearSessionCookie(res: NextResponse, req: NextRequest) {
 
 export async function destroySession(req: NextRequest) {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
-  if (token) await prisma.session.deleteMany({ where: { tokenHash: hashToken(token) } }).catch(() => undefined);
+  if (!token) return;
+  const tokenHash = hashToken(token);
+  sessionCache.delete(tokenHash);
+  await prisma.session.deleteMany({ where: { tokenHash } }).catch(() => undefined);
+}
+
+// ── Session cache ────────────────────────────────────────────────────────────
+// Every signed-in request resolves its session; with a remote database that is a full network
+// round trip each time. Valid sessions are remembered briefly (per process) — logging out,
+// changing the password or account details, and deleting the account drop the entries.
+const SESSION_CACHE_MS = 5 * 60_000;
+const gs = globalThis as unknown as { sfSessions?: Map<string, { user: AuthUser; expiresAt: number; until: number }> };
+const sessionCache = (gs.sfSessions ??= new Map());
+
+/** Forget the cached sessions of a user (after account changes), except optionally one token. */
+export function forgetUserSessions(userId: string, keepTokenHash?: string) {
+  for (const [hash, entry] of sessionCache) {
+    if (entry.user.id === userId && hash !== keepTokenHash) sessionCache.delete(hash);
+  }
 }
 
 export interface AuthUser {
@@ -101,11 +119,17 @@ export interface AuthUser {
 export async function getAuthUser(req: NextRequest): Promise<AuthUser | null> {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (token && /^[\w-]{20,100}$/.test(token)) {
+    const tokenHash = hashToken(token);
+    const now = Date.now();
+    const cached = sessionCache.get(tokenHash);
+    if (cached && cached.until > now && cached.expiresAt > now) return cached.user;
     const session = await prisma.session.findUnique({
-      where: { tokenHash: hashToken(token) },
+      where: { tokenHash },
       select: { id: true, expiresAt: true, lastSeenAt: true, user: { select: { id: true, username: true } } },
     });
     if (session && session.expiresAt.getTime() > Date.now()) {
+      if (sessionCache.size > 5000) sessionCache.clear();
+      sessionCache.set(tokenHash, { user: session.user, expiresAt: session.expiresAt.getTime(), until: now + SESSION_CACHE_MS });
       if (Date.now() - session.lastSeenAt.getTime() > TOUCH_EVERY_MS) {
         void prisma.session.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } }).catch(() => undefined);
       }

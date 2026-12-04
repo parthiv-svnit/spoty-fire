@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { createSession, hashPassword, hashToken, SESSION_COOKIE, setSessionCookie, verifyPassword } from '@/lib/auth';
+import { createSession, forgetUserSessions, hashPassword, hashToken, SESSION_COOKIE, setSessionCookie, verifyPassword } from '@/lib/auth';
 import { dbRoute, jsonError, readJson, requireUser } from '@/lib/api';
 import { validatePassword } from '@/lib/userData';
 
@@ -18,6 +18,7 @@ export const POST = dbRoute('POST /api/me/password', async (req: NextRequest) =>
     prisma.user.update({ where: { id: me.id }, data: { passwordHash: await hashPassword(next) } }),
     prisma.session.deleteMany({ where: { userId: me.id, ...(current ? { NOT: { tokenHash: hashToken(current) } } : {}) } }),
   ]);
+  forgetUserSessions(me.id, current ? hashToken(current) : undefined);
   const res = NextResponse.json({ ok: true });
   if (!current) {
     const { token, expiresAt } = await createSession(me.id, req);
