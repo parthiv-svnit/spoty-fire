@@ -15,7 +15,7 @@ in sync to within a few milliseconds. Audio streams through a headless YouTube p
 - [Tech stack](#tech-stack) · [Quick start](#quick-start) · [Features](#features)
 - [Environment variables](#environment-variables) · [Project structure](#project-structure)
 - [Phones on your Wi-Fi](#phones-on-your-wi-fi) · [Scripts](#scripts)
-- [How listen-together works](#how-listen-together-works) · [Deploying](#deploying)
+- [Keyboard shortcuts](#keyboard-shortcuts) · [How listen-together works](#how-listen-together-works) · [Deploying](#deploying)
 
 ## Tech stack
 
@@ -58,10 +58,21 @@ Open http://localhost:3000. `dev:all` also prints an **“Open on your phone”*
   Artists · Playlists · Profiles, with infinite loading and "did you mean".
 - **Browse:** Home (Quick picks, trending, new releases, top artists, charts, moods), Explore
   (moods & genres), album / artist / playlist pages with artwork-tinted headers, and shareable
-  song pages.
-- **Player:** queue with drag-to-reorder, **Autoplay** of similar songs when the queue ends,
-  start radio from any song, real lyrics, a Related tab, shuffle/repeat, keyboard shortcuts,
-  and lock-screen / media-key controls (Media Session).
+  song pages. Every song shows its **YouTube Music view count**, and **View credits** lists
+  performers, writers and producers.
+- **A feed that follows you:** Quick picks, "Because you listened to…" and mixes are built from
+  your likes, playlists and listening history. They load instantly from cache and refresh with
+  new songs on every visit. Signed-out visitors get trending songs.
+- **Player:** one **Up next** list (played · now playing · queue · Autoplay) like YouTube Music.
+  Click any song to play it without reordering anything; drag songs between the queue and
+  Autoplay. Autoplay continues with similar songs after albums and playlists end. Shuffle
+  reorders the upcoming songs once and turning it off restores the original order.
+- **Synced lyrics:** time-synced lyrics highlight word by word with the song and scroll on
+  their own (plain lyrics when no synced version exists), with a source credit.
+- **Phones:** a mobile layout with a swipeable mini player, and a proper lock-screen /
+  notification player (title, artists, artwork, progress, play/pause, next/previous, seek).
+  Playback keeps going when the screen is off or you switch apps.
+- **Progress bar:** hover to see the time at any point; ←/→ jump 10 s with a visible flash.
 - **Accounts (Instagram-style):** email + password sign-up in 5 steps (account → birthday →
   photo & bio → music taste → privacy), live username availability with suggestions, a password
   strength meter, profile photo upload (cropped and compressed in the browser), pronouns,
@@ -73,6 +84,10 @@ Open http://localhost:3000. `dev:all` also prints an **“Open on your phone”*
   guest's live sync accuracy, network and play state, and the host can **pause/resume, change
   the volume of, mute or remove any guest's device**. Guests can also pause or resume their own
   device without affecting the room, and rejoin in sync when they resume.
+- **Shared queue with per-guest permissions:** guests see the host's Up next and Autoplay by
+  default. The host decides, per guest or for everyone at once, who can **see the queue** (it can
+  be hidden), **edit the queue** (add, remove, reorder) and **control playback** (play, skip,
+  seek, pause the room). The server enforces the permissions.
 
 ## Environment variables
 
@@ -133,6 +148,25 @@ spoty-fire/
 | `npm run lint` / `npm run typecheck` | ESLint / `tsc --noEmit` |
 | `npm run db:push` | Sync `prisma/schema.prisma` to the database |
 
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| Space or K | Play / pause |
+| Shift + N / Shift + P | Next / previous song |
+| ← / → | Back / forward 10 seconds |
+| Shift + ↑ / ↓ | Volume up / down (with an on-screen volume scale) |
+| M | Mute / unmute |
+| L | Like / unlike the current song |
+| S | Shuffle on / off |
+| R | Repeat: off → all → one |
+| Q | Open / close the queue |
+| / | Search |
+| Esc | Close Now Playing |
+
+Shortcuts are ignored while you type in a field or a menu or dialog is open. In a room, guests
+can skip and seek only with the host's playback permission.
+
 ## How listen-together works
 
 Devices stay **~2–10 ms apart** in steady playback (measured: −4 ms between two Chrome instances).
@@ -149,6 +183,11 @@ Devices stay **~2–10 ms apart** in steady playback (measured: −4 ms between 
 5. **Per-device control.** Guests report sync, volume, mute and local pause (`sync_report`).
    The host's `peer_command` (pause / resume / volume / mute / unmute / kick) is relayed to that
    device. A paused guest keeps tracking the timeline, so it resumes exactly in sync.
+6. **The host's audio leads.** If the host's song loads slowly or stalls, the room continues
+   from where the host's audio actually is instead of skipping ahead to catch up with the clock.
+7. **Shared queue.** The host publishes its queue (`host_queue`); the server forwards it only to
+   guests allowed to see it (`room_queue`). Guest edits arrive as `guest_action`, are checked
+   against that guest's permissions by the server and applied by the host.
 
 `src/lib/syncController.ts` holds the sync logic. For diagnostics, run
 `localStorage.setItem('sf-debug','1')` and reload; `window.__sfSync.state()` and
@@ -163,6 +202,8 @@ version on the device. If several songs in a row can't play, playback stops with
 message instead of skipping through the whole queue.
 
 ## Deploying
+
+**Step-by-step guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** (Neon, Upstash, Render, Vercel).
 
 The Next.js app and the sync server are **two processes**:
 
