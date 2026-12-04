@@ -66,8 +66,19 @@ export function ShelfRow({ title, strapline, moreHref, children, cardWidth = 184
 }
 
 /** Render a catalogue shelf: songs → quick-pick grid, videos → wide cards, others → cards. */
+/** Trending / chart shelves of songs or music videos read best as a song list. */
+export function isTrackListShelf(shelf: ShelfData) {
+  if (!/trending|top songs|chart/i.test(shelf.title)) return false;
+  const tracks = shelf.items.filter((i) => i.type === 'song' || i.type === 'video').length;
+  return tracks >= 6 && tracks >= shelf.items.length * 0.8;
+}
+
 export function CatalogueShelf({ shelf, first }: { shelf: ShelfData; first?: boolean }) {
   const songs = shelf.items.filter((i): i is TrackItem => i.type === 'song');
+  if (isTrackListShelf(shelf)) {
+    const tracks = shelf.items.filter((i): i is TrackItem => i.type === 'song' || i.type === 'video');
+    return <QuickPicks title={shelf.title} strapline={shelf.strapline} tracks={tracks} moreHref={shelf.moreHref} />;
+  }
   if (songs.length >= 6 && songs.length >= shelf.items.length * 0.8) {
     return <QuickPicks title={shelf.title} strapline={shelf.strapline} tracks={songs} moreHref={shelf.moreHref} />;
   }

@@ -12,6 +12,7 @@ import { ArtistLinks } from './ArtistLinks';
 import { Equalizer } from './TrackList';
 import { TrackMenu } from './TrackMenu';
 import { LikeButton } from './LikeButton';
+import { TrackViews } from './TrackViews';
 
 function QuickItem({ track }: { track: Track }) {
   const [menu, setMenu] = useState<MenuPoint | null>(null);
@@ -40,7 +41,10 @@ function QuickItem({ track }: { track: Track }) {
         </div>
         <div className="tl-sub" onClick={(e) => e.stopPropagation()}>
           <ArtistLinks track={track} max={2} />
-          {track.album?.name && track.album.name !== track.title && <> • {track.album.id ? <Link href={`/album/${track.album.id}`}>{track.album.name}</Link> : track.album.name}</>}
+          {track.album?.name && track.album.name !== track.title ? (
+            <span className="hide-xs"> • {track.album.id ? <Link href={`/album/${track.album.id}`}>{track.album.name}</Link> : track.album.name}</span>
+          ) : null}
+          <TrackViews track={track} prefix=" • " />
         </div>
       </button>
       <div className="end">

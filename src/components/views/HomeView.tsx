@@ -2,8 +2,9 @@
 
 import { useMemo } from 'react';
 import Link from 'next/link';
-import { Heart, Play, Radio, Sparkles, Users } from 'lucide-react';
+import { Heart, Play, Radio, RefreshCw, Sparkles, Users } from 'lucide-react';
 import { useHomeFeed } from '@/lib/music/hooks';
+import { refreshForYou, useForYou, useOnRepeat } from '@/lib/music/useForYou';
 import { useHydrated } from '@/hooks/useHydrated';
 import { useClientHour } from '@/hooks/useClient';
 import { useUserStore } from '@/store/userStore';
@@ -11,7 +12,8 @@ import { useLibraryStore } from '@/store/libraryStore';
 import { usePlayerStore } from '@/store/playerStore';
 import { Artwork } from '@/components/ui/Artwork';
 import { CardsSkeleton, RowsSkeleton } from '@/components/ui/Skeletons';
-import { CatalogueShelf, ShelfRow } from '@/components/music/Shelf';
+import { CatalogueShelf, ShelfRow, isTrackListShelf } from '@/components/music/Shelf';
+import { QuickPicks } from '@/components/music/QuickPicks';
 import { MediaCard } from '@/components/music/MediaCard';
 import { playTracks, startRadio } from '@/lib/playback';
 import type { MoodCategory, Track } from '@/lib/music/types';
@@ -47,6 +49,17 @@ export function HomeView() {
   const played = useLibraryStore((s) => s.played);
   const inRoom = usePlayerStore((s) => Boolean(s.sync.sessionId));
   const { data, isPending, isError } = useHomeFeed();
+  const forYou = useForYou();
+  const onRepeat = useOnRepeat();
+  const personal = forYou.shelves;
+  const [firstPersonal, ...restPersonal] = personal;
+  const personalTitles = new Set(personal.map((s) => s.title.toLowerCase()));
+  // The signed-out YouTube Music home has its own (generic) "Quick picks" — ours replaces it.
+  const allGeneric = (data?.shelves ?? []).filter((s) => !(firstPersonal && personalTitles.has(s.title.toLowerCase())));
+  // The trending song list stays near the top: first when signed out, right after Quick picks otherwise.
+  const trending = allGeneric.find(isTrackListShelf);
+  const generic = allGeneric.filter((s) => s !== trending);
+  const trendingFirst = !user;
   // Time-of-day greeting is read on the client only (no clock during prerender).
   const hour = useClientHour();
   const hello = hour === null ? 'Welcome' : greeting(hour);
@@ -100,11 +113,43 @@ export function HomeView() {
         )}
       </section>
 
+      {trending && trendingFirst && <CatalogueShelf shelf={trending} first />}
+
+      {forYou.isLoading && hydrated && !firstPersonal && (
+        <section className="section">
+          <div className="sk sk-text" style={{ width: 160, height: 22, marginBottom: 18 }} />
+          <RowsSkeleton rows={4} />
+        </section>
+      )}
+
+      {firstPersonal && (
+        <div className="foryou-bar fade-in">
+          <Sparkles size={16} />
+          <span className="truncate">
+            {hydrated && forYou.data?.basedOn.length ? <>Tuned to <b>{forYou.data.basedOn.join(', ')}</b> and what you play</> : 'Picked for you'}
+          </span>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={refreshForYou} aria-label="Refresh recommendations">
+            <RefreshCw size={15} className={forYou.isFetching ? 'spin' : undefined} /> <span className="hide-xs">Refresh</span>
+          </button>
+        </div>
+      )}
+      {firstPersonal && <div className="feed-fade" data-fetching={forYou.isFetching}><CatalogueShelf shelf={firstPersonal} first={!trending || !trendingFirst} /></div>}
+
+      {trending && !trendingFirst && <CatalogueShelf shelf={trending} />}
+
       {hydrated && recent.length > 6 && (
         <ShelfRow title="Listen again" strapline={name ?? undefined}>
           {recent.map((t) => <MediaCard key={t.videoId} item={{ ...t, type: t.kind === 'video' ? 'video' : 'song' }} />)}
         </ShelfRow>
       )}
+
+      {restPersonal.length > 0 && (
+        <div className="feed-fade" data-fetching={forYou.isFetching}>
+          {restPersonal.map((shelf) => <CatalogueShelf key={shelf.title} shelf={shelf} />)}
+        </div>
+      )}
+
+      {onRepeat.length >= 4 && <QuickPicks title="On repeat" strapline="Your most played lately" tracks={onRepeat} />}
 
       {isPending && (
         <>
@@ -122,14 +167,17 @@ export function HomeView() {
       {data?.notice && <p className="small subtle" style={{ marginTop: 20 }}>{data.notice}</p>}
       {isError && <p className="small subtle" style={{ marginTop: 20 }}>Couldn’t load recommendations. Check your connection and refresh.</p>}
 
-      {data?.shelves.map((shelf, i) => (
+      {generic.length > 0 && personal.length > 0 && (
+        <div className="section-divider"><span>Trending &amp; new</span></div>
+      )}
+      {generic.map((shelf, i) => (
         <div key={shelf.title}>
-          <CatalogueShelf shelf={shelf} first={i === 0} />
+          <CatalogueShelf shelf={shelf} first={i === 0 && !firstPersonal && !trending} />
           {i === 1 && !inRoom && (
             <section className="section">
-              <div className="party-hero" style={{ display: 'flex', alignItems: 'center', gap: 28, flexWrap: 'wrap', padding: 32 }}>
+              <div className="party-hero home-party">
                 <div className="feature-icon" style={{ marginBottom: 0, width: 60, height: 60 }}><Users size={28} /></div>
-                <div style={{ flex: 1, minWidth: 240 }}>
+                <div style={{ flex: 1, minWidth: 220 }}>
                   <h2 style={{ fontSize: '1.5rem', marginBottom: 6 }}>Listen together, in perfect sync</h2>
                   <p>Start a room and every phone, laptop and speaker plays the same beat at the same moment — within milliseconds.</p>
                 </div>
