@@ -23,6 +23,31 @@ export interface PeerStat {
   muted: boolean;
   avatarUrl?: string | null;
   joinedAt?: number;
+  /** what the host lets this guest change */
+  perms?: RoomPerms;
+}
+
+/** Per-guest permissions in a listen-together room (granted by the host). */
+export interface RoomPerms {
+  /** see the queue, autoplay and played songs (on by default; the host can hide them) */
+  view: boolean;
+  /** add, remove, reorder songs; clear the queue; autoplay on/off */
+  queue: boolean;
+  /** play any song, skip, go back, seek, pause / resume the room */
+  playback: boolean;
+}
+
+/** A guest's permissions until the host changes them: see everything, change nothing. */
+export const DEFAULT_PERMS: RoomPerms = { view: true, queue: false, playback: false };
+
+/** The host's play order, mirrored to every guest. */
+export interface RoomQueue {
+  history: Track[];
+  current: Track | null;
+  queue: Track[];
+  autoQueue: Track[];
+  autoplay: boolean;
+  source: string | null;
 }
 
 export interface SyncState {
@@ -40,6 +65,16 @@ export interface SyncState {
   peers: PeerStat[];
   /** guest only: playback paused on this device while staying in the room */
   localPaused: boolean;
+  /** guest only: what the host lets this device change */
+  perms: RoomPerms;
+  /** guest only: the host's queue */
+  roomQueue: RoomQueue | null;
+}
+
+export interface QueuePos {
+  /** past = already played (history), queue = up next, auto = autoplay suggestions */
+  list: 'past' | 'queue' | 'auto';
+  index: number;
 }
 
 export interface SeekRequest {
@@ -68,6 +103,8 @@ interface PlayerState {
   isExpanded: boolean;
   repeatMode: RepeatMode;
   isShuffle: boolean;
+  /** while shuffle is on: the upcoming songs in their original order (restored when it's turned off) */
+  unshuffled: Track[] | null;
 
   // ── Sync ──────────────────────────────────────────────────────
   sync: SyncState;
@@ -87,6 +124,8 @@ interface PlayerState {
   toggleAutoplay: () => void;
   playFromAutoQueue: (index: number) => void;
   playFromQueue: (index: number) => void;
+  /** Jump back to a previously played song; everything after it returns to the queue. */
+  playFromHistory: (index: number) => void;
   playNext: (opts?: { auto?: boolean }) => void;
   playPrev: () => void;
   togglePlay: () => void;
@@ -102,6 +141,11 @@ interface PlayerState {
   addToQueueNext: (track: Track | Track[]) => void;
   removeFromQueue: (index: number) => void;
   reorderQueue: (from: number, to: number) => void;
+  /** Move a song within / between the queue and the autoplay list (drag and drop). */
+  moveQueueItem: (from: QueuePos, to: QueuePos) => void;
+  /** Remove a song from the already-played part of the list. */
+  removeFromHistory: (index: number) => void;
+  removeFromAutoQueue: (index: number) => void;
   clearQueue: () => void;
 
   // ── UI actions ────────────────────────────────────────────────
@@ -129,6 +173,8 @@ export const DEFAULT_SYNC: SyncState = {
   status: 'idle',
   peers: [],
   localPaused: false,
+  perms: DEFAULT_PERMS,
+  roomQueue: null,
 };
 
 const HISTORY_LIMIT = 50;
@@ -139,6 +185,40 @@ const nextSeek = (time: number): SeekRequest => ({ time: Math.max(0, time), id: 
 
 const pushHistory = (history: Track[], track: Track | null) =>
   track ? [...history.filter((t) => t.videoId !== track.videoId), track].slice(-HISTORY_LIMIT) : history;
+
+/** Append several tracks (oldest first) to the history, like playing through them. */
+const pushHistoryMany = (history: Track[], tracks: (Track | null)[]) => tracks.reduce((h, t) => pushHistory(h, t), history);
+
+function shuffled<T>(list: T[]): T[] {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/**
+ * Shuffle off: put the upcoming songs back in their original order. Songs added while
+ * shuffled ("Play next" at the front, "Add to queue" later) keep their place around them.
+ */
+function unshuffle(queue: Track[], original: Track[]): Track[] {
+  const left = new Map<string, number>();
+  for (const t of queue) left.set(t.videoId, (left.get(t.videoId) ?? 0) + 1);
+  const restored: Track[] = [];
+  for (const t of original) {
+    const n = left.get(t.videoId) ?? 0;
+    if (n > 0) {
+      restored.push(t);
+      left.set(t.videoId, n - 1);
+    }
+  }
+  const origIds = new Set(original.map((t) => t.videoId));
+  const firstOriginal = queue.findIndex((t) => origIds.has(t.videoId));
+  const added = (from: number, to: number) => queue.slice(from, to).filter((t) => !origIds.has(t.videoId));
+  if (firstOriginal === -1) return queue;
+  return [...added(0, firstOriginal), ...restored, ...added(firstOriginal, queue.length)];
+}
 
 const dedupe = (tracks: Track[]) => {
   const seen = new Set<string>();
@@ -161,6 +241,7 @@ export const usePlayerStore = create<PlayerState>()(
       isExpanded: false,
       repeatMode: 'off',
       isShuffle: false,
+      unshuffled: null,
       sync: DEFAULT_SYNC,
       socketConnected: false,
       outputOffsetMs: 0,
@@ -179,27 +260,41 @@ export const usePlayerStore = create<PlayerState>()(
       playTrackList: (tracks, startIndex = 0, source = null) => {
         if (tracks.length === 0) return;
         const start = Math.min(Math.max(startIndex, 0), tracks.length - 1);
-        const { currentTrack, history } = get();
+        const { currentTrack, history, isShuffle } = get();
+        if (isShuffle) {
+          // Shuffle on: the picked song plays, every other song of the list follows in random order.
+          const rest = tracks.filter((_, i) => i !== start).slice(0, QUEUE_LIMIT);
+          set({
+            currentTrack: tracks[start],
+            queue: shuffled(rest),
+            unshuffled: rest,
+            autoQueue: [],
+            queueSource: source,
+            isPlaying: true,
+            history: currentTrack?.videoId === tracks[start].videoId ? history : [],
+            ...(currentTrack?.videoId === tracks[start].videoId ? { seekRequest: nextSeek(0) } : {}),
+          });
+          return;
+        }
         set({
+          unshuffled: null,
           currentTrack: tracks[start],
           queue: tracks.slice(start + 1).slice(0, QUEUE_LIMIT),
           autoQueue: [],
           queueSource: source,
           isPlaying: true,
-          history: currentTrack?.videoId === tracks[start].videoId ? history : pushHistory(history, currentTrack),
+          // A new list replaces the old one (like YouTube Music): songs before the one picked are
+          // its "already played" part; re-picking the current song keeps the list's past.
+          history: currentTrack?.videoId === tracks[start].videoId && start === 0 ? history : pushHistoryMany([], tracks.slice(0, start)),
           ...(currentTrack?.videoId === tracks[start].videoId ? { seekRequest: nextSeek(0) } : {}),
         });
       },
 
       shufflePlay: (tracks, source = null) => {
         if (!tracks.length) return;
-        const shuffled = [...tracks];
-        for (let i = shuffled.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1));
-          [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-        }
-        get().playTrackList(shuffled, 0, source);
         set({ isShuffle: true });
+        // A random first song; the rest follow shuffled (original order kept for "shuffle off").
+        get().playTrackList(tracks, Math.floor(Math.random() * tracks.length), source);
       },
 
       replaceTrack: (videoId, replacement) => {
@@ -218,13 +313,17 @@ export const usePlayerStore = create<PlayerState>()(
           return { autoQueue: [...s.autoQueue, ...tracks.filter((t) => !taken.has(t.videoId))].slice(0, 100) };
         }),
       toggleAutoplay: () => set((s) => ({ autoplay: !s.autoplay })),
+      // One linear list (history · current · queue · autoplay): jumping ahead moves everything
+      // in between to "previously played", in order — nothing disappears.
+      // An autoplay song slots in right after the current one and plays; the queue keeps its
+      // order after it and the other autoplay suggestions stay where they are.
       playFromAutoQueue: (index) => {
         const { autoQueue, currentTrack, history } = get();
         const track = autoQueue[index];
         if (!track) return;
         set({
           currentTrack: track,
-          autoQueue: autoQueue.slice(index + 1),
+          autoQueue: autoQueue.filter((_, i) => i !== index),
           history: pushHistory(history, currentTrack),
           isPlaying: true,
         });
@@ -236,15 +335,28 @@ export const usePlayerStore = create<PlayerState>()(
         if (!track) return;
         set({
           currentTrack: track,
-          queue: queue.filter((_, i) => i !== index),
-          history: pushHistory(history, currentTrack),
+          queue: queue.slice(index + 1),
+          history: pushHistoryMany(history, [currentTrack, ...queue.slice(0, index)]),
           isPlaying: true,
           ...(currentTrack?.videoId === track.videoId ? { seekRequest: nextSeek(0) } : {}),
         });
       },
 
+      playFromHistory: (index) => {
+        const { queue, currentTrack, history } = get();
+        const track = history[index];
+        if (!track) return;
+        const after = [...history.slice(index + 1), ...(currentTrack ? [currentTrack] : [])];
+        set({
+          currentTrack: track,
+          history: history.slice(0, index),
+          queue: [...after, ...queue].slice(0, QUEUE_LIMIT),
+          isPlaying: true,
+        });
+      },
+
       playNext: ({ auto = false } = {}) => {
-        const { queue, history, currentTrack, repeatMode, isShuffle } = get();
+        const { queue, history, currentTrack, repeatMode } = get();
 
         // Repeat-one only applies when a track finishes on its own.
         if (auto && repeatMode === 'one' && currentTrack) {
@@ -274,7 +386,8 @@ export const usePlayerStore = create<PlayerState>()(
           return;
         }
 
-        const nextIdx = isShuffle ? Math.floor(Math.random() * queue.length) : 0;
+        // Shuffle already randomised the queue's order, so "next" is always the next row.
+        const nextIdx = 0;
         const next = queue[nextIdx];
         set({
           currentTrack: next,
@@ -350,14 +463,31 @@ export const usePlayerStore = create<PlayerState>()(
           q.splice(Math.min(Math.max(to, 0), q.length), 0, item);
           return { queue: q };
         }),
-      clearQueue: () => set({ queue: [], queueSource: null }),
+      moveQueueItem: (from, to) =>
+        set((s) => {
+          const lists = { past: [...s.history], queue: [...s.queue], auto: [...s.autoQueue] };
+          const src = lists[from.list];
+          if (from.index < 0 || from.index >= src.length) return {};
+          const [item] = src.splice(from.index, 1);
+          const dst = lists[to.list];
+          dst.splice(Math.min(Math.max(to.index, 0), dst.length), 0, item);
+          return { history: lists.past.slice(-HISTORY_LIMIT), queue: lists.queue.slice(0, QUEUE_LIMIT), autoQueue: lists.auto };
+        }),
+      removeFromHistory: (index) => set((s) => ({ history: s.history.filter((_, i) => i !== index) })),
+      removeFromAutoQueue: (index) => set((s) => ({ autoQueue: s.autoQueue.filter((_, i) => i !== index) })),
+      clearQueue: () => set({ queue: [], queueSource: null, unshuffled: null }),
 
       // ── UI ────────────────────────────────────────────────────
       setExpanded: (v) => set({ isExpanded: v }),
       setRepeatMode: (m) => set({ repeatMode: m }),
       cycleRepeatMode: () =>
         set((s) => ({ repeatMode: s.repeatMode === 'off' ? 'all' : s.repeatMode === 'all' ? 'one' : 'off' })),
-      toggleShuffle: () => set((s) => ({ isShuffle: !s.isShuffle })),
+      toggleShuffle: () =>
+        set((s) =>
+          s.isShuffle
+            ? { isShuffle: false, queue: s.unshuffled ? unshuffle(s.queue, s.unshuffled) : s.queue, unshuffled: null }
+            : { isShuffle: true, unshuffled: s.queue, queue: shuffled(s.queue) },
+        ),
 
       // ── Sync ──────────────────────────────────────────────────
       setSync: (s) => set((state) => ({ sync: { ...state.sync, ...s } })),
@@ -385,6 +515,7 @@ export const usePlayerStore = create<PlayerState>()(
         isMuted: s.isMuted,
         repeatMode: s.repeatMode,
         isShuffle: s.isShuffle,
+        unshuffled: s.unshuffled,
         queue: s.queue,
         history: s.history.slice(-20),
         outputOffsetMs: s.outputOffsetMs,

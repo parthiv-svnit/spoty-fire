@@ -8,6 +8,7 @@ import type { AlbumPage, ArtistPage, MusicItem, PlaylistPage, Track } from './mu
 import { toTrackFromItem } from './music/client';
 import { usePlayerStore } from '@/store/playerStore';
 import { toast } from '@/components/ui/Toaster';
+import { sendGuestAction } from './syncClient';
 
 export const albumQuery = (id: string) => ({
   queryKey: ['album', id],
@@ -33,10 +34,19 @@ export const radioQuery = (opts: { videoId?: string; playlistId?: string }) => (
   staleTime: 10 * 60_000,
 });
 
-/** Guests in a party room follow the host and can't change what's playing. */
+/** In a listen-together room as a guest (the host's player plays for everyone)? */
+function isRoomGuest(): boolean {
+  const { sync } = usePlayerStore.getState();
+  return Boolean(sync.sessionId && !sync.isHost);
+}
+
+/**
+ * Guests change what plays only with the host's "control playback" permission — their
+ * requests then go to the host's player. Everyone else plays locally.
+ */
 export function canChangeTrack(): boolean {
   const { sync } = usePlayerStore.getState();
-  if (sync.sessionId && !sync.isHost) {
+  if (isRoomGuest() && !sync.perms.playback) {
     toast('The host controls what plays in this room', 'info');
     return false;
   }
@@ -45,22 +55,65 @@ export function canChangeTrack(): boolean {
 
 export function playTracks(tracks: Track[], index = 0, source: string | null = null) {
   if (!tracks.length || !canChangeTrack()) return;
+  if (isRoomGuest()) return void sendGuestAction({ action: 'playList', args: { tracks: tracks.slice(0, 200), index: Math.min(index, 199), source } });
   usePlayerStore.getState().playTrackList(tracks, index, source);
 }
 
 export function shuffleTracks(tracks: Track[], source: string | null = null) {
   if (!tracks.length || !canChangeTrack()) return;
+  if (isRoomGuest()) return void sendGuestAction({ action: 'playList', args: { tracks: tracks.slice(0, 200), index: 0, source, shuffle: true } });
   usePlayerStore.getState().shufflePlay(tracks, source);
 }
 
 export function playSingle(track: Track) {
   if (!canChangeTrack()) return;
+  if (isRoomGuest()) return void sendGuestAction({ action: 'playList', args: { tracks: [track], index: 0, source: null } });
   usePlayerStore.getState().setTrack(track);
+}
+
+/** Next / previous / seek / play-pause: the room's player for guests allowed to control it. */
+export function skipNext() {
+  if (!isRoomGuest()) return usePlayerStore.getState().playNext();
+  if (canChangeTrack()) void sendGuestAction({ action: 'next' });
+}
+export function skipPrev() {
+  if (!isRoomGuest()) return usePlayerStore.getState().playPrev();
+  if (canChangeTrack()) void sendGuestAction({ action: 'prev' });
+}
+export function seekTo(time: number) {
+  if (!isRoomGuest()) return usePlayerStore.getState().seek(time);
+  if (canChangeTrack()) void sendGuestAction({ action: 'seek', args: { time } });
+}
+/** Guests: play / pause the whole room (their own device has "Pause on this device"). */
+export function toggleRoomPlayback() {
+  if (!isRoomGuest()) return usePlayerStore.getState().togglePlay();
+  if (canChangeTrack()) void sendGuestAction({ action: 'toggle' });
+}
+
+/** "Play next" / "Add to queue" — for guests, with the host's "edit queue" permission. */
+export async function enqueue(tracks: Track[], next: boolean) {
+  if (!tracks.length) return;
+  const many = tracks.length > 1;
+  if (isRoomGuest()) {
+    if (!usePlayerStore.getState().sync.perms.queue) {
+      toast('The host hasn’t let you edit the queue', 'info');
+      return;
+    }
+    if (await sendGuestAction({ action: 'add', args: { tracks: tracks.slice(0, 200), next } })) {
+      toast(next ? (many ? `${tracks.length} songs will play next in the room` : 'Will play next in the room') : many ? `Added ${tracks.length} songs to the room’s queue` : 'Added to the room’s queue', 'success');
+    }
+    return;
+  }
+  const s = usePlayerStore.getState();
+  if (next) s.addToQueueNext(tracks);
+  else s.addToQueue(tracks);
+  toast(next ? (many ? `${tracks.length} songs will play next` : 'Will play next') : many ? `Added ${tracks.length} songs to queue` : 'Added to queue', 'success');
 }
 
 /** Play one song and keep going with similar songs (YouTube Music behaviour). */
 export async function startRadio(track: Track, { announce = false } = {}) {
   if (!canChangeTrack()) return;
+  if (isRoomGuest()) return void sendGuestAction({ action: 'radio', args: { track } });
   const s = usePlayerStore.getState();
   s.playTrackList([track], 0, `${track.title} radio`);
   try {
