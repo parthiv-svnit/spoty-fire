@@ -330,6 +330,20 @@ async function prepare(track: Track, pos: number, myGen: number, allowWarm = tru
  * joins a little later — at the timeline's position for that later instant — so it
  * never drags the others. Retries reuse the buffer just warmed and allow more lead.
  */
+/**
+ * Host: the host's own audio is the reference. When its player can't start on time (slow
+ * load) or stalls, move the shared timeline to where the host's audio really is — instead of
+ * skipping ahead to "catch up" with a clock nobody heard. Guests follow the new anchor.
+ */
+function hostRebase(position: number, startInMs: number) {
+  if (role !== 'host' || !anchor?.track) return;
+  const now = serverNow();
+  const next: Anchor = { track: anchor.track, playing: true, position: Math.max(0, position), serverTime: now + startInMs, issuedAt: now };
+  dlog(`host rebase pos=${next.position.toFixed(2)} in=${startInMs}ms`);
+  hooks?.publish(next);
+  syncController.applyAnchor(next);
+}
+
 async function startPlayback(myGen: number): Promise<void> {
   const a = anchor;
   if (!a?.track || !a.playing) return;
@@ -358,7 +372,9 @@ async function startPlayback(myGen: number): Promise<void> {
     const startAt = startLocal + (landed - wantPos) * 1000;
     if (startAt - playLatencyMs - Date.now() < 30) {
       dlog(`start missed by ${Math.round(Date.now() - (startAt - playLatencyMs))}ms, attempt ${attempt}`);
-      continue; // preparing took too long — aim for a later instant
+      // Host: the song loaded slowly — start from where it is ready, a moment from now.
+      if (role === 'host') return hostRebase(landed, LEAD.resync + playLatencyMs);
+      continue; // guest: preparing took too long — aim for a later instant
     }
 
     phase = 'scheduled';
@@ -499,7 +515,9 @@ function tick() {
     if (state === YT_STATE.BUFFERING) {
       setStatus('buffering');
       runBufferingSince ||= now;
-      if (now - runBufferingSince > RUN_STALL_MS && now >= cooldownUntil) {
+      // The host waits for its own audio (the timeline is rebased when it resumes);
+      // a guest stuck mid-song rebuilds playback at the timeline position.
+      if (role === 'guest' && now - runBufferingSince > RUN_STALL_MS && now >= cooldownUntil) {
         // Stuck mid-song: rebuild playback at the timeline position instead of waiting forever.
         dlog('stall while running: resync');
         runBufferingSince = 0;
@@ -528,8 +546,10 @@ function tick() {
 
         if (!frozen) {
           const ms = Math.abs(median) * 1000;
-          // Everyone, host included, follows the shared timeline (it never jumps for others).
-          if (ms > HARD_MS) resync();
+          // Guests follow the shared timeline. A host that fell behind (its player buffered)
+          // moves the timeline to its real position instead of skipping the part not heard.
+          if (ms > HARD_MS && role === 'host' && median < 0 && pos !== null) hostRebase(pos, 0);
+          else if (ms > HARD_MS) resync();
           else if (ms > SOFT_MS) correct(median);
           else setStatus('in-sync');
           if (ms > SOFT_MS) readings = [];

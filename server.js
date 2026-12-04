@@ -134,6 +134,83 @@ function sanitizeAnchor(a) {
   };
 }
 
+// ── Shared queue + guest permissions ─────────────────────────────────────────
+// Guests see the queue by default; changing anything needs the host's permission.
+const DEFAULT_PERMS = Object.freeze({ view: true, queue: false, playback: false });
+/** Which permission each guest action needs. */
+const ACTION_PERM = {
+  add: 'queue', remove: 'queue', move: 'queue', clear: 'queue', autoplay: 'queue',
+  play: 'playback', next: 'playback', prev: 'playback', toggle: 'playback', seek: 'playback', playList: 'playback', radio: 'playback',
+};
+const LISTS = ['past', 'queue', 'auto'];
+
+function sanitizeTracks(list, max) {
+  return (Array.isArray(list) ? list : []).slice(0, max).map(sanitizeTrack).filter(Boolean);
+}
+
+function sanitizeQueue(q) {
+  if (!q || typeof q !== 'object') return null;
+  return {
+    history: sanitizeTracks(q.history, 40),
+    current: sanitizeTrack(q.current),
+    queue: sanitizeTracks(q.queue, 200),
+    autoQueue: sanitizeTracks(q.autoQueue, 30),
+    autoplay: q.autoplay !== false,
+    source: typeof q.source === 'string' ? q.source.slice(0, 200) : null,
+  };
+}
+
+function sanitizePos(p) {
+  if (!p || typeof p !== 'object' || !LISTS.includes(p.list)) return null;
+  const index = Math.floor(Number(p.index));
+  return Number.isFinite(index) && index >= 0 && index < 1000 ? { list: p.list, index } : null;
+}
+
+/** Validate a guest action's arguments (the host applies them to its own player). */
+function sanitizeArgs(action, a) {
+  const args = a && typeof a === 'object' ? a : {};
+  const videoId = typeof args.videoId === 'string' && /^[\w-]{6,20}$/.test(args.videoId) ? args.videoId : null;
+  switch (action) {
+    case 'add': {
+      const tracks = sanitizeTracks(args.tracks, 200);
+      return tracks.length ? { tracks, next: args.next === true } : null;
+    }
+    case 'remove':
+    case 'play': {
+      const pos = sanitizePos(args.pos);
+      return pos && videoId ? { pos, videoId } : null;
+    }
+    case 'move': {
+      const from = sanitizePos(args.from);
+      const to = sanitizePos(args.to);
+      return from && to && videoId ? { from, to, videoId } : null;
+    }
+    case 'seek': {
+      const time = Number(args.time);
+      return Number.isFinite(time) && time >= 0 ? { time: Math.min(time, 24 * 3600) } : null;
+    }
+    case 'autoplay':
+      return { on: args.on === true };
+    case 'playList': {
+      const tracks = sanitizeTracks(args.tracks, 200);
+      const index = Math.max(0, Math.min(Math.floor(Number(args.index) || 0), tracks.length - 1));
+      return tracks.length
+        ? { tracks, index, shuffle: args.shuffle === true, source: typeof args.source === 'string' ? args.source.slice(0, 200) : null }
+        : null;
+    }
+    case 'radio': {
+      const track = sanitizeTrack(args.track);
+      return track ? { track } : null;
+    }
+    default:
+      return {};
+  }
+}
+
+function permsOf(session, socket) {
+  return session.perms.get(socket.data.guestKey || socket.id) || DEFAULT_PERMS;
+}
+
 const STATUSES = ['idle', 'preparing', 'in-sync', 'correcting', 'buffering', 'waiting', 'paused'];
 
 function sendPeerStats(session) {
@@ -154,15 +231,18 @@ function sendPeerStats(session) {
       volume: st ? st.volume : null,
       muted: st ? st.muted : false,
       joinedAt: (peer && peer.data.joinedAt) || Date.now(),
+      perms: peer ? permsOf(session, peer) : DEFAULT_PERMS,
     });
   }
   io.to(session.hostSocketId).emit('peer_stats', { peers });
 }
 
 /** Accept a display name + optional https avatar from the client. */
-function setIdentity(socket, { name, avatarUrl }) {
+function setIdentity(socket, { name, avatarUrl, guestKey }) {
   if (isNonEmptyString(name, 80)) socket.data.name = name;
   if (typeof avatarUrl === 'string' && /^https:\/\/\S{4,500}$/.test(avatarUrl)) socket.data.avatarUrl = avatarUrl;
+  // Stable per-device key: a guest keeps its permissions across reloads and reconnects.
+  if (typeof guestKey === 'string' && /^[\w-]{8,64}$/.test(guestKey)) socket.data.guestKey = guestKey;
 }
 
 async function allocatePin(sessionId) {
@@ -234,7 +314,10 @@ function attachGuest(socket, session) {
   socket.data.isHost = false;
   broadcastPeers(session);
   sendPeerStats(session);
-  return { ok: true, sessionId: session.id, isHost: false, pin: null, peers: session.peers.size, anchor: session.anchor };
+  return {
+    ok: true, sessionId: session.id, isHost: false, pin: null, peers: session.peers.size, anchor: session.anchor,
+    queue: permsOf(session, socket).view ? session.queue : null, perms: permsOf(session, socket),
+  };
 }
 
 /** Wrap a handler: tolerate missing payload/ack, and never let an exception escape. */
@@ -278,6 +361,10 @@ io.on('connection', (socket) => {
       hostSocketId: socket.id,
       peers: new Set([socket.id]),
       anchor: null,
+      /** the host's play order, mirrored to guests */
+      queue: null,
+      /** guestKey → { queue, playback } */
+      perms: new Map(),
       stats: new Map(),
       graceTimer: null,
       pinRefresh: null,
@@ -294,8 +381,8 @@ io.on('connection', (socket) => {
     console.log(`[Session] Created ${sessionId} PIN ${pin}`);
   }));
 
-  socket.on('join_by_pin', handler(async ({ pin, name, avatarUrl }, reply) => {
-    setIdentity(socket, { name, avatarUrl });
+  socket.on('join_by_pin', handler(async ({ pin, name, avatarUrl, guestKey }, reply) => {
+    setIdentity(socket, { name, avatarUrl, guestKey });
     const now = Date.now();
     socket.data.joinAttempts = socket.data.joinAttempts.filter((t) => now - t < 60_000);
     if (socket.data.joinAttempts.length >= JOIN_ATTEMPTS_PER_MIN) {
@@ -318,8 +405,8 @@ io.on('connection', (socket) => {
   }));
 
   // Re-attach after a reconnect or page reload.
-  socket.on('resume_session', handler(async ({ sessionId, hostKey, name, avatarUrl }, reply) => {
-    setIdentity(socket, { name, avatarUrl });
+  socket.on('resume_session', handler(async ({ sessionId, hostKey, name, avatarUrl, guestKey }, reply) => {
+    setIdentity(socket, { name, avatarUrl, guestKey });
     const session = isNonEmptyString(sessionId, 64) && sessions.get(sessionId);
     if (!session) return reply({ ok: false, error: 'Session has ended' });
 
@@ -394,6 +481,63 @@ io.on('connection', (socket) => {
       peer.emit('remote_command', { action, value });
     }
   });
+
+  // Host → everyone: the current play order (history · current · queue · autoplay).
+  socket.on('host_queue', (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    const session = sessions.get(payload.sessionId);
+    if (!session || session.hostSocketId !== socket.id) return;
+    const queue = sanitizeQueue(payload.queue);
+    if (!queue) return;
+    session.queue = queue;
+    // Only to guests allowed to see it (the host can hide the queue per guest).
+    for (const id of session.peers) {
+      if (id === socket.id) continue;
+      const peer = io.sockets.sockets.get(id);
+      if (peer && permsOf(session, peer).view) peer.emit('room_queue', queue);
+    }
+  });
+
+  // Host → one guest (or '*' = every guest): what they may change.
+  socket.on('peer_permissions', (payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    const session = sessions.get(payload.sessionId);
+    if (!session || session.hostSocketId !== socket.id) return;
+    const p = payload.perms && typeof payload.perms === 'object' ? payload.perms : {};
+    const targets = payload.peerId === '*'
+      ? [...session.peers].filter((id) => id !== socket.id)
+      : session.peers.has(payload.peerId) && payload.peerId !== socket.id ? [payload.peerId] : [];
+    for (const target of targets) {
+      const peer = io.sockets.sockets.get(target);
+      if (!peer) continue;
+      const before = permsOf(session, peer);
+      const perms = {
+        view: typeof p.view === 'boolean' ? p.view : before.view,
+        queue: typeof p.queue === 'boolean' ? p.queue : before.queue,
+        playback: typeof p.playback === 'boolean' ? p.playback : before.playback,
+      };
+      session.perms.set(peer.data.guestKey || peer.id, perms);
+      peer.emit('permissions', { perms });
+      if (perms.view !== before.view) peer.emit('room_queue', perms.view ? session.queue : null);
+    }
+    sendPeerStats(session);
+  });
+
+  // Guest → host: change the shared queue / playback (only with the host's permission).
+  socket.on('guest_action', handler(async ({ sessionId, action, args }, reply) => {
+    const session = sessions.get(sessionId);
+    if (!session || !session.peers.has(socket.id) || session.hostSocketId === socket.id) return reply({ ok: false, error: 'Not in this room' });
+    const need = ACTION_PERM[action];
+    if (!need) return reply({ ok: false, error: 'Unknown action' });
+    if (!permsOf(session, socket)[need]) {
+      return reply({ ok: false, error: need === 'queue' ? 'The host hasn’t let you edit the queue' : 'The host hasn’t let you control playback' });
+    }
+    if (!session.hostSocketId) return reply({ ok: false, error: 'The host is reconnecting — try again in a moment' });
+    const clean = sanitizeArgs(action, args);
+    if (!clean) return reply({ ok: false, error: 'Invalid request' });
+    io.to(session.hostSocketId).emit('guest_action', { from: { id: socket.id, name: socket.data.name || 'A guest' }, action, args: clean });
+    reply({ ok: true });
+  }));
 
   socket.on('leave_session', () => detachFromSession(socket));
 

@@ -7,10 +7,10 @@ import { useQuery } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
 import QRCode from 'qrcode';
 import {
-  Copy, Crown, Gauge, Headphones, LogOut, Pause, Play, Power, Radio, Smartphone, UserX, Users, Volume2, VolumeX, Wifi,
+  Copy, Crown, Eye, Gauge, Headphones, ListMusic, Lock, LogOut, Pause, Play, Power, Radio, SkipForward, Smartphone, Unlock, UserX, Users, Volume2, VolumeX, Wifi,
 } from 'lucide-react';
 import { useSocket } from '@/hooks/useSocket';
-import { usePlayerStore, type PeerStat, type SyncStatus } from '@/store/playerStore';
+import { DEFAULT_PERMS, usePlayerStore, type PeerStat, type RoomPerms, type SyncStatus } from '@/store/playerStore';
 import { useUserStore } from '@/store/userStore';
 import { syncController } from '@/lib/syncController';
 import { api } from '@/lib/apiClient';
@@ -21,6 +21,7 @@ import { Dialog } from '@/components/ui/Dialog';
 import { toast } from '@/components/ui/Toaster';
 import { ArtistLinks } from '@/components/music/ArtistLinks';
 import { VolumeControl } from '@/components/player/PersistentPlayer';
+import { useNowPlaying } from '@/components/player/nowPlayingStore';
 
 type Tone = 'good' | 'warn' | 'bad' | undefined;
 
@@ -55,6 +56,38 @@ function personOf(name: string) {
   return { username: who || 'guest', displayName: who };
 }
 
+const PERM_LABELS: { key: keyof RoomPerms; label: string; verb: string; hint: string; icon: React.ReactNode }[] = [
+  { key: 'view', label: 'See queue', verb: 'see the queue', hint: 'See the queue, autoplay and played songs', icon: <Eye size={14} /> },
+  { key: 'queue', label: 'Edit queue', verb: 'edit the queue', hint: 'Add, remove and reorder songs in the queue', icon: <ListMusic size={14} /> },
+  { key: 'playback', label: 'Control playback', verb: 'control playback', hint: 'Play songs, skip, seek and pause for everyone', icon: <SkipForward size={14} /> },
+];
+
+/** The host's per-guest permission switches. */
+function PermToggles({ peerId, perms, who }: { peerId: string; perms: RoomPerms; who: string }) {
+  const { setPeerPermissions } = useSocket();
+  return (
+    <div className="perm-toggles" role="group" aria-label={`What ${who} can change`}>
+      {PERM_LABELS.map((p) => (
+        <button
+          key={p.key}
+          type="button"
+          className="perm-chip"
+          aria-pressed={perms[p.key]}
+          title={`${p.hint} — ${perms[p.key] ? 'allowed' : 'not allowed'}`}
+          onClick={() => {
+            setPeerPermissions(peerId, { [p.key]: !perms[p.key] });
+            toast(`${who} ${perms[p.key] ? 'can no longer' : 'can now'} ${p.verb}`, 'success');
+          }}
+        >
+          {perms[p.key] ? <Unlock size={13} /> : <Lock size={13} />}
+          {p.icon}
+          {p.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** A guest device row with the host's remote controls. */
 function GuestDevice({ peer }: { peer: PeerStat }) {
   const { commandPeer } = useSocket();
@@ -74,6 +107,7 @@ function GuestDevice({ peer }: { peer: PeerStat }) {
           {device && <span><Smartphone size={12} /> {device}</span>}
           {peer.rttMs > 0 && <span><Wifi size={12} /> {peer.rttMs} ms</span>}
         </div>
+        <PermToggles peerId={peer.id} perms={peer.perms ?? DEFAULT_PERMS} who={who} />
       </div>
       <div className="device-controls">
         <button
@@ -204,7 +238,7 @@ function Qr({ text }: { text: string }) {
 }
 
 function HostRoom() {
-  const { sync, leaveSession, commandPeer } = useSocket();
+  const { sync, leaveSession, commandPeer, setPeerPermissions } = useSocket();
   const user = useUserStore((s) => s.user);
   const [confirmEnd, setConfirmEnd] = useState(false);
   const health = useQuery({ queryKey: ['health'], queryFn: () => api<{ lan: string[] }>('/api/health'), staleTime: Infinity });
@@ -219,6 +253,7 @@ function HostRoom() {
   const joinUrl = sync.pin && base ? `${base}/sync?join=${sync.pin}` : '';
   const anyPlaying = sync.peers.some((p) => !p.localPaused);
   const allMuted = sync.peers.length > 0 && sync.peers.every((p) => p.muted || p.volume === 0);
+  const everyone = (key: keyof RoomPerms) => sync.peers.length > 0 && sync.peers.every((p) => p.perms?.[key]);
 
   return (
     <>
@@ -258,6 +293,30 @@ function HostRoom() {
               </div>
             )}
           </div>
+          {sync.peers.length > 1 && (
+            <div className="perm-all">
+              <span className="small subtle">Everyone:</span>
+              {PERM_LABELS.map((p) => {
+                const on = everyone(p.key);
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    className="perm-chip"
+                    aria-pressed={on}
+                    onClick={() => {
+                      setPeerPermissions('*', { [p.key]: !on });
+                      toast(`${on ? 'Guests can no longer' : 'Every guest can now'} ${p.verb}`, 'success');
+                    }}
+                  >
+                    {on ? <Unlock size={13} /> : <Lock size={13} />}
+                    {p.icon}
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div className="device">
             <Avatar user={user ?? { username: 'you', displayName: 'You' }} size={42} />
             <div style={{ minWidth: 0 }}>
@@ -322,7 +381,7 @@ function GuestRoom() {
             <VolumeControl width={120} />
           </div>
           <p className="small subtle" style={{ marginTop: 12 }}>
-            {paused ? 'Paused here only — the room keeps playing. Resume to jump back in, perfectly in sync.' : isPlaying ? 'The host controls the music. Pausing here won’t affect anyone else.' : 'The host paused the music.'}
+            {paused ? 'Paused here only — the room keeps playing. Resume to jump back in, perfectly in sync.' : isPlaying ? (sync.perms.playback ? 'You can control the room’s music. Pausing here won’t affect anyone else.' : 'The host controls the music. Pausing here won’t affect anyone else.') : 'The music is paused for the room.'}
           </p>
         </div>
       </div>
@@ -330,8 +389,25 @@ function GuestRoom() {
         <ThisDevice title="Your sync" />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div className="panel">
+            <h3 style={{ marginBottom: 10 }}>What you can do</h3>
+            <div className="perm-list">
+              {PERM_LABELS.map((p) => (
+                <div key={p.key} className="perm-line" data-on={sync.perms[p.key]}>
+                  {sync.perms[p.key] ? <Unlock size={15} /> : <Lock size={15} />}
+                  <div>
+                    <b>{p.label}</b>
+                    <span className="small subtle">{sync.perms[p.key] ? p.hint : p.key === 'view' ? 'The host has hidden the queue' : 'Only the host can do this — ask them for permission'}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <button type="button" className="btn btn-outline btn-sm" style={{ marginTop: 14 }} onClick={() => useNowPlaying.getState().show('queue')} disabled={!currentTrack}>
+              <ListMusic size={15} /> {sync.perms.queue || sync.perms.playback ? 'Open the queue' : 'See the queue'}
+            </button>
+          </div>
+          <div className="panel">
             <h3 style={{ marginBottom: 8 }}>How it works</h3>
-            <p className="small">Every device plays from a shared, clock-calibrated timeline. The host decides what plays; you can pause or change the volume on your own device anytime — and so can the host.</p>
+            <p className="small">Every device plays from a shared, clock-calibrated timeline. You can pause or change the volume on your own device anytime — and so can the host.</p>
           </div>
           <button type="button" className="btn btn-outline" onClick={leaveSession}><LogOut size={16} /> Leave room</button>
         </div>
