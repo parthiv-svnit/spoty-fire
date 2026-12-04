@@ -249,8 +249,9 @@ function PlaybackForm() {
 }
 
 const SHORTCUTS: [string, string][] = [
-  ['Space', 'Play / pause'], ['Shift + N', 'Next song'], ['Shift + P', 'Previous song'], ['M', 'Mute / unmute'],
-  ['Shift + ↑ / ↓', 'Volume up / down'], ['L', 'Like the current song'], ['/', 'Search'], ['Esc', 'Close now playing'],
+  ['Space or K', 'Play / pause'], ['Shift + N', 'Next song'], ['Shift + P', 'Previous song'], ['← / →', 'Back / forward 10 seconds'],
+  ['Shift + ↑ / ↓', 'Volume up / down'], ['M', 'Mute / unmute'], ['L', 'Like / unlike the current song'], ['S', 'Shuffle on / off'],
+  ['R', 'Repeat: off → all → one'], ['Q', 'Open / close the queue'], ['/', 'Search'], ['Esc', 'Close now playing'],
 ];
 
 export function SettingsView() {

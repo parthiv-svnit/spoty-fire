@@ -37,6 +37,8 @@ let telemetry: Telemetry | null = null;
 let ytState: number = YT_STATE.UNSTARTED;
 /** Telemetry sampled before this wall-clock time is stale (a command changed playback since). */
 let staleBefore = 0;
+/** Position just asked for: shown until the player reports from there (so a jump is instant). */
+let pendingSeek: { time: number; at: number } | null = null;
 let availableRates: number[] = [1];
 let reportedVideoId: string | null = null;
 let hasPlayed = false;
@@ -58,7 +60,11 @@ function onMessage(e: MessageEvent) {
   if (Array.isArray(info.availablePlaybackRates)) availableRates = (info.availablePlaybackRates as number[]).filter(Number.isFinite);
   if (typeof info.playerState === 'number') ytState = info.playerState;
   const vd = info.videoData as { video_id?: unknown } | undefined;
-  if (vd && typeof vd.video_id === 'string') reportedVideoId = vd.video_id;
+  if (vd && typeof vd.video_id === 'string') {
+    // A new video: the previous one's position must not be extrapolated any further.
+    if (vd.video_id !== reportedVideoId) telemetry = null;
+    reportedVideoId = vd.video_id;
+  }
   const rate = typeof info.playbackRate === 'number' ? info.playbackRate : (telemetry?.rate ?? 1);
 
   if (typeof info.currentTime === 'number') {
@@ -117,6 +123,13 @@ export const engine = {
     return reportedVideoId;
   },
   set loadedVideoId(id: string | null) {
+    // Loading another video: drop the old position so the progress bar waits at 0 until
+    // the new video actually plays (instead of running on while it loads).
+    if (id !== loadedVideoId) {
+      telemetry = null;
+      pendingSeek = null;
+      staleBefore = Date.now();
+    }
     loadedVideoId = id;
   },
 
@@ -137,6 +150,12 @@ export const engine = {
     staleBefore = Date.now();
   },
 
+  /** A seek was requested: report `time` right away until fresh telemetry arrives. */
+  markSeek(time: number) {
+    staleBefore = Date.now();
+    pendingSeek = { time: Math.max(0, time), at: Date.now() };
+  },
+
   /**
    * Precise media position at wall-clock `now`, or null if no fresh sample exists
    * (e.g. right after a seek, until the iframe reports again).
@@ -151,7 +170,15 @@ export const engine = {
   /** Best-effort position: precise when possible, else the API's cached value. */
   getCurrentTime(): number {
     const precise = engine.precisePosition();
-    if (precise !== null) return precise;
+    if (precise !== null) {
+      pendingSeek = null;
+      return precise;
+    }
+    if (pendingSeek) {
+      const age = Date.now() - pendingSeek.at;
+      if (age < 2500) return pendingSeek.time + (ytState === YT_STATE.PLAYING ? age / 1000 : 0);
+      pendingSeek = null;
+    }
     try {
       return player?.getCurrentTime() ?? 0;
     } catch {

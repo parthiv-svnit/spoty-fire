@@ -10,6 +10,25 @@ import { usePlayerStore } from '@/store/playerStore';
 import { engine, loadYouTubeApi, YT_STATE } from '@/lib/playerEngine';
 import { initSync, setLocalPause } from '@/lib/syncClient';
 import { syncController } from '@/lib/syncController';
+import { seekTo, skipNext, skipPrev } from '@/lib/playback';
+import { setBackgroundAudio, setNowPlayingMetadata, setNowPlayingPosition } from '@/lib/mediaSession';
+
+// ── Background playback ──────────────────────────────────────────────────────
+// Mobile browsers pause embedded video players when the page goes to the background
+// (screen off, app switch). A pause that arrives right as the page is hidden — while the
+// listener still wants music — is the browser's, not the listener's: resume it.
+let hiddenAt = 0;
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    hiddenAt = document.visibilityState === 'hidden' ? Date.now() : 0;
+  });
+}
+function resumeIfBackgroundPaused() {
+  if (!hiddenAt || Date.now() - hiddenAt > 2500) return;
+  const s = usePlayerStore.getState();
+  if (!s.currentTrack || !s.isPlaying || s.sync.localPaused || syncController.busy) return;
+  window.setTimeout(() => engine.call((p) => p.playVideo()), 60);
+}
 import { api } from '@/lib/apiClient';
 import { toast } from '@/components/ui/Toaster';
 import { Artwork } from '@/components/ui/Artwork';
@@ -17,8 +36,11 @@ import { ArtistLinks } from '@/components/music/ArtistLinks';
 import { LikeButton } from '@/components/music/LikeButton';
 import type { Track } from '@/lib/music/types';
 import { NowPlaying } from './NowPlaying';
-import { SeekBar, formatTime } from './SeekBar';
+import { VolumeHud } from './VolumeHud';
+import { LiveProgress, SeekBar, formatTime } from './SeekBar';
 import { useNowPlaying } from './nowPlayingStore';
+import { useTint } from '@/hooks/useTint';
+import { useSwipe } from '@/hooks/useSwipe';
 
 /** Errors that mean "this upload can't play here" (not found / private / embedding blocked). */
 const UNPLAYABLE = new Set([2, 5, 100, 101, 150, 152, 153]);
@@ -115,13 +137,13 @@ export function VolumeControl({ width = 110 }: { width?: number }) {
 export function PersistentPlayer() {
   const {
     currentTrack, isPlaying, isMuted, volume, seekRequest, queueLength, sync, repeatMode, isShuffle,
-    togglePlay, seek, playNext, playPrev, cycleRepeatMode, toggleShuffle,
+    togglePlay, cycleRepeatMode, toggleShuffle,
   } = usePlayerStore(
     useShallow((s) => ({
       currentTrack: s.currentTrack, isPlaying: s.isPlaying, isMuted: s.isMuted, volume: s.volume,
       seekRequest: s.seekRequest, queueLength: s.queue.length + s.autoQueue.length, sync: s.sync,
       repeatMode: s.repeatMode, isShuffle: s.isShuffle,
-      togglePlay: s.togglePlay, seek: s.seek, playNext: s.playNext, playPrev: s.playPrev,
+      togglePlay: s.togglePlay,
       cycleRepeatMode: s.cycleRepeatMode, toggleShuffle: s.toggleShuffle,
     })),
   );
@@ -183,6 +205,7 @@ export function PersistentPlayer() {
                 setBlocked(false);
                 consecutiveFailures = 0;
               }
+              if (e.data === YT_STATE.PAUSED) resumeIfBackgroundPaused();
               if (e.data === YT_STATE.ENDED) {
                 const s = usePlayerStore.getState();
                 // Guests follow the host, who will send the next track.
@@ -266,6 +289,7 @@ export function PersistentPlayer() {
   // ── Play / pause ───────────────────────────────────────────────────────────
   useEffect(() => {
     if (!ready || !videoId || syncController.active) return;
+    engine.invalidate();
     engine.call((p) => (isPlaying ? p.playVideo() : p.pauseVideo()));
   }, [ready, isPlaying, videoId]);
 
@@ -282,6 +306,8 @@ export function PersistentPlayer() {
   // ── Seek requests ──────────────────────────────────────────────────────────
   useEffect(() => {
     if (!ready || !seekRequest || syncController.active) return;
+    // The old position must not be shown (or extrapolated) once we've jumped.
+    engine.markSeek(seekRequest.time);
     engine.call((p) => {
       p.seekTo(seekRequest.time, true);
       // seekTo() on a cued video starts playback, so re-assert the intended state.
@@ -308,40 +334,25 @@ export function PersistentPlayer() {
     return () => clearInterval(id);
   }, [ready]);
 
-  // ── Space toggles playback (outside of form fields) ───────────────────────
+  // ── Media Session: phone notification / lock screen / headset / media keys ──
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return;
-      const el = e.target as HTMLElement | null;
-      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(el.tagName) || el.getAttribute('role') === 'row')) return;
-      const s = usePlayerStore.getState();
-      if (!s.currentTrack) return;
-      e.preventDefault();
-      if (s.sync.sessionId && !s.sync.isHost) setLocalPause(!s.sync.localPaused);
-      else s.togglePlay();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  // ── Media Session: lock screen / headset / media keys ─────────────────────
-  useEffect(() => {
-    if (!('mediaSession' in navigator) || !currentTrack) return;
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: currentTrack.title,
-        artist: currentTrack.channelTitle,
-        album: currentTrack.album?.name ?? '',
-        artwork: [{ src: currentTrack.thumbnailUrl, sizes: '544x544' }],
-      });
-    } catch {
-      /* unsupported */
-    }
+    setNowPlayingMetadata(currentTrack);
   }, [currentTrack]);
   useEffect(() => {
+    const playing = Boolean(currentTrack && isPlaying && !localPaused);
+    // Our own (silent) media keeps the page in charge of the notification and alive in the background.
+    setBackgroundAudio(playing);
     if (!('mediaSession' in navigator)) return;
-    navigator.mediaSession.playbackState = currentTrack ? (isPlaying && !localPaused ? 'playing' : 'paused') : 'none';
+    navigator.mediaSession.playbackState = currentTrack ? (playing ? 'playing' : 'paused') : 'none';
   }, [currentTrack, isPlaying, localPaused]);
+  useEffect(() => {
+    if (!currentTrack) return;
+    // Notification progress bar: refresh once a second (and right away on changes).
+    const update = () => setNowPlayingPosition(engine.getCurrentTime(), engine.getDuration());
+    update();
+    const id = setInterval(update, 1000);
+    return () => clearInterval(id);
+  }, [currentTrack, isPlaying, localPaused, seekRequest]);
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
@@ -356,20 +367,25 @@ export function PersistentPlayer() {
     };
     set('play', () => (guest() ? setLocalPause(false) : st().setIsPlaying(true)));
     set('pause', () => (guest() ? setLocalPause(true) : st().setIsPlaying(false)));
-    set('nexttrack', () => !guest() && st().playNext());
-    set('previoustrack', () => !guest() && st().playPrev());
-    set('seekto', (d) => !guest() && d.seekTime !== undefined && st().seek(d.seekTime));
+    // Guests: only with the host's "control playback" permission (forwarded to the host).
+    const canNav = () => !guest() || st().sync.perms.playback;
+    set('nexttrack', () => canNav() && skipNext());
+    set('previoustrack', () => canNav() && skipPrev());
+    set('seekto', (d) => canNav() && d.seekTime !== undefined && seekTo(d.seekTime));
+    set('seekbackward', (d) => canNav() && seekTo(Math.max(0, engine.getCurrentTime() - (d.seekOffset ?? 10))));
+    set('seekforward', (d) => canNav() && seekTo(engine.getCurrentTime() + (d.seekOffset ?? 10)));
+    set('stop', () => (guest() ? setLocalPause(true) : st().setIsPlaying(false)));
     return () => {
-      for (const a of ['play', 'pause', 'nexttrack', 'previoustrack', 'seekto'] as MediaSessionAction[]) set(a, null);
+      for (const a of ['play', 'pause', 'nexttrack', 'previoustrack', 'seekto', 'seekbackward', 'seekforward', 'stop'] as MediaSessionAction[]) set(a, null);
     };
   }, []);
 
   const handleSeek = useCallback(
     (t: number) => {
-      seek(t);
+      seekTo(t);
       setDisplayTime(t);
     },
-    [seek],
+    [],
   );
 
   /** Resume after the browser blocked autoplay (needs a user gesture). */
@@ -393,27 +409,55 @@ export function PersistentPlayer() {
     setDuration(currentTrack?.duration ?? 0);
   }
 
+  const tint = useTint(currentTrack?.thumbnailUrl);
+  const leftRef = useRef<HTMLDivElement>(null);
+  // Phones: swipe the mini player up to expand, sideways to skip.
+  const swipe = useSwipe({
+    follow: 'x',
+    target: () => leftRef.current,
+    onUp: () => currentTrack && showNowPlaying(),
+    onLeft: () => currentTrack && !lockNav && skipNext(),
+    onRight: () => currentTrack && !lockNav && skipPrev(),
+  });
+
   const buffering = isPlaying && !localPaused && ytState === YT_STATE.BUFFERING;
   const playingNow = isPlaying && !localPaused;
-  const lockNav = !currentTrack || isGuest;
+  /** skip / seek: guests need the host's playback permission; shuffle / repeat stay the host's */
+  const lockNav = !currentTrack || (isGuest && !sync.perms.playback);
+  const lockModes = !currentTrack || isGuest;
   const shownDuration = duration || currentTrack?.duration || 0;
   const RepeatIcon = repeatMode === 'one' ? Repeat1 : Repeat;
 
   return (
     <>
+      <VolumeHud />
       {npOpen && (
         <NowPlaying displayTime={displayTime} duration={shownDuration} onSeek={handleSeek} blocked={blocked} onPlayPause={onPlayPause} buffering={buffering} />
       )}
 
-      <div className="player" role="region" aria-label="Player">
+      <div
+        className="player"
+        role="region"
+        aria-label="Player"
+        data-has-track={Boolean(currentTrack)}
+        style={{ ['--tint' as string]: tint }}
+        {...swipe.handlers}
+        onClick={(e) => {
+          // Phones: tapping the mini player (outside its buttons) opens the full player.
+          if (!currentTrack || swipe.wasDrag() || !window.matchMedia('(max-width: 760px)').matches) return;
+          if ((e.target as HTMLElement).closest('button, input')) return;
+          e.preventDefault();
+          showNowPlaying();
+        }}
+      >
         {/* Left — track */}
-        <div className="player-left">
+        <div className="player-left" ref={leftRef}>
           {currentTrack ? (
             <>
               <button type="button" onClick={() => showNowPlaying()} aria-label="Open now playing" style={{ position: 'relative', borderRadius: 6 }}>
                 <Artwork src={currentTrack.thumbnailUrl} seed={currentTrack.videoId} className="player-art" eager />
               </button>
-              <div className="player-meta">
+              <div className="player-meta" key={currentTrack.videoId}>
                 <div className="player-title">
                   {currentTrack.album?.id ? <Link href={`/album/${currentTrack.album.id}`}>{currentTrack.title}</Link> : <button type="button" onClick={() => showNowPlaying()}>{currentTrack.title}</button>}
                 </div>
@@ -434,10 +478,10 @@ export function PersistentPlayer() {
         {/* Center — transport + progress */}
         <div className="player-center">
           <div className="player-controls">
-            <button type="button" className="icon-btn sm hide-xs" data-on={isShuffle} onClick={toggleShuffle} disabled={lockNav} aria-label="Shuffle" aria-pressed={isShuffle} title="Shuffle">
+            <button type="button" className="icon-btn sm hide-xs" data-on={isShuffle} onClick={toggleShuffle} disabled={lockModes} aria-label="Shuffle" aria-pressed={isShuffle} title="Shuffle">
               <Shuffle size={18} />
             </button>
-            <button type="button" className="icon-btn hide-xs" onClick={playPrev} disabled={lockNav} aria-label="Previous" title="Previous (Shift+P)">
+            <button type="button" className="icon-btn hide-xs" onClick={skipPrev} disabled={lockNav} aria-label="Previous" title="Previous (Shift+P)">
               <SkipBack size={20} fill="currentColor" />
             </button>
             <button
@@ -451,16 +495,16 @@ export function PersistentPlayer() {
             >
               {buffering ? <span className="spinner" style={{ width: 18, height: 18 }} /> : playingNow && !blocked ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" style={{ marginLeft: 2 }} />}
             </button>
-            <button type="button" className="icon-btn" onClick={() => playNext()} disabled={lockNav} aria-label="Next" title="Next (Shift+N)">
+            <button type="button" className="icon-btn" onClick={skipNext} disabled={lockNav} aria-label="Next" title="Next (Shift+N)">
               <SkipForward size={20} fill="currentColor" />
             </button>
-            <button type="button" className="icon-btn sm hide-xs" data-on={repeatMode !== 'off'} onClick={cycleRepeatMode} disabled={lockNav} aria-label={`Repeat: ${repeatMode}`} title={`Repeat: ${repeatMode}`}>
+            <button type="button" className="icon-btn sm hide-xs" data-on={repeatMode !== 'off'} onClick={cycleRepeatMode} disabled={lockModes} aria-label={`Repeat: ${repeatMode}`} title={`Repeat: ${repeatMode}`}>
               <RepeatIcon size={18} />
             </button>
           </div>
           <div className="progress">
             <span className="time">{formatTime(displayTime)}</span>
-            <SeekBar value={displayTime} max={shownDuration} onCommit={handleSeek} disabled={lockNav} label="Seek" />
+            <SeekBar value={displayTime} max={shownDuration} onCommit={handleSeek} disabled={lockNav} label="Seek" live={playingNow && !npOpen} />
             <span className="time">{formatTime(shownDuration)}</span>
           </div>
         </div>
@@ -485,11 +529,7 @@ export function PersistentPlayer() {
           </button>
         </div>
 
-        {currentTrack && shownDuration > 0 && (
-          <div className="mini-progress" aria-hidden="true">
-            <i style={{ width: `${Math.min(100, (displayTime / shownDuration) * 100)}%` }} />
-          </div>
-        )}
+        {currentTrack && shownDuration > 0 && <LiveProgress max={shownDuration} active={!npOpen} />}
       </div>
     </>
   );
